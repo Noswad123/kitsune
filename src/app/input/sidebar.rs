@@ -392,6 +392,7 @@ mod integration_views_sidebar {
                     revision: 1,
                     items: (0..128)
                         .map(|i| IntegrationViewItem {
+                            terminal_target: None,
                             information: None,
                             id: format!("opaque-{i}"),
                             label: format!("label {i}"),
@@ -541,6 +542,7 @@ mod integration_views_sidebar {
                                 epoch: owner.epoch.clone(),
                                 revision: 1,
                                 items: vec![IntegrationViewItem {
+                                    terminal_target: None,
                                     information: None,
                                     id: "same-id".into(),
                                     label: format!("{source} label"),
@@ -667,6 +669,7 @@ mod integration_views_sidebar {
                     revision: 4,
                     items: (0..128)
                         .map(|i| IntegrationViewItem {
+                            terminal_target: None,
                             information: None,
                             id: format!("opaque-{i}"),
                             label: format!("second {i}"),

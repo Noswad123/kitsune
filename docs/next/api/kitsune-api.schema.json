@@ -2139,6 +2139,9 @@
             },
             "presentation": {
               "$ref": "#/schemas/request/$defs/IntegrationViewPresentation"
+            },
+            "terminal_target": {
+              "$ref": "#/schemas/request/$defs/TerminalReference"
             }
           },
           "required": [
@@ -2850,6 +2853,9 @@
         },
         "PaneRenameParams": {
           "properties": {
+            "expected_terminal": {
+              "$ref": "#/schemas/request/$defs/TerminalReference"
+            },
             "label": {
               "type": [
                 "string",
@@ -3823,6 +3829,27 @@
           },
           "required": [
             "terminal_id"
+          ],
+          "type": "object"
+        },
+        "TerminalReference": {
+          "additionalProperties": false,
+          "description": "An exact generic terminal incarnation, never a pane/name alias.",
+          "properties": {
+            "runtime_generation": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "terminal_id": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "terminal_id",
+            "runtime_generation"
           ],
           "type": "object"
         },

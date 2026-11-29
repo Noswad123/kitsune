@@ -1362,6 +1362,11 @@ impl HeadlessServer {
             // Equal geometry does not mean this client received the captured frame.
             self.app.state.integration_views_displayed = None;
             self.app.state.integration_inspector.displayed = None;
+            if self.app.state.integration_inspector.rename.take().is_some() {
+                self.app.state.name_input.clear();
+                self.app.state.rename_pane_target = None;
+                self.app.state.mode = app::Mode::IntegrationInspector;
+            }
             self.foreground_client_id = client_id;
         }
         changed
@@ -4350,6 +4355,221 @@ mod tests {
             IntegrationViewItem, ViewOpenParams, ViewOwnerParams, ViewReplaceParams,
         };
 
+        fn targeted_server(
+            now: Instant,
+        ) -> (
+            HeadlessServer,
+            crate::api::schema::TerminalReference,
+            tokio::sync::mpsc::Receiver<bytes::Bytes>,
+            ViewOwnerParams,
+        ) {
+            let (mut server, old) = server(now);
+            server
+                .app
+                .state
+                .workspaces
+                .push(crate::workspace::Workspace::test_new("incidental"));
+            server
+                .app
+                .state
+                .workspaces
+                .push(crate::workspace::Workspace::test_new("target"));
+            server.app.state.ensure_test_terminals();
+            server.app.state.active = Some(0);
+            let pane = server.app.state.workspaces[1].tabs[0].root_pane;
+            let terminal_id = server.app.state.terminal_id_for_pane(1, pane).unwrap();
+            let (runtime, input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+            let target = crate::api::schema::TerminalReference {
+                terminal_id: terminal_id.to_string(),
+                runtime_generation: runtime.runtime_generation().into(),
+            };
+            server
+                .app
+                .terminal_runtimes
+                .insert(terminal_id.clone(), runtime);
+            server
+                .app
+                .state
+                .terminals
+                .get_mut(&terminal_id)
+                .unwrap()
+                .set_manual_label("original".into());
+            server.app.state.integration_views.close(&old, now).unwrap();
+            let opened = server
+                .app
+                .state
+                .integration_views
+                .open(
+                    &ViewOpenParams {
+                        source: old.source.clone(),
+                        version: 4,
+                    },
+                    now,
+                )
+                .unwrap();
+            let owner = ViewOwnerParams {
+                source: old.source,
+                lease: opened.lease,
+                epoch: opened.epoch,
+            };
+            server
+                .app
+                .state
+                .integration_views
+                .replace(
+                    &ViewReplaceParams {
+                        source: owner.source.clone(),
+                        lease: owner.lease.clone(),
+                        epoch: owner.epoch.clone(),
+                        revision: 1,
+                        items: vec![IntegrationViewItem {
+                            id: "agent".into(),
+                            label: "Published agent".into(),
+                            detail: String::new(),
+                            presentation: None,
+                            information: None,
+                            terminal_target: Some(target.clone()),
+                        }],
+                    },
+                    now,
+                )
+                .unwrap();
+            (server, target, input, owner)
+        }
+
+        #[tokio::test]
+        async fn targeted_row_rename_draft_is_invalidated_on_foreground_connection_change() {
+            use crossterm::event::KeyCode;
+            let (mut server, target, mut input, _) = targeted_server(Instant::now());
+            let terminal_id = server
+                .app
+                .state
+                .terminal_id_for_pane(1, server.app.state.workspaces[1].tabs[0].root_pane)
+                .unwrap();
+            assert_eq!(terminal_id.to_string(), target.terminal_id);
+            let (_a_control, a_render) = connect(&mut server, 1);
+            let (_b_control, b_render) = connect(&mut server, 2);
+            server.promote_client_to_foreground(1);
+            server.app.state.open_integration_inspector();
+            server.render_and_stream();
+            a_render.try_recv().unwrap();
+            b_render.try_recv().unwrap();
+            inspector_key(&mut server, 1, KeyCode::Char('r'));
+            assert_eq!(server.app.state.mode, app::Mode::RenamePane);
+            assert!(server.app.state.integration_inspector.rename.is_some());
+            server.app.state.name_input = "must not apply".into();
+            // A new foreground cannot save the previous client's draft, even at equal geometry.
+            inspector_key(&mut server, 2, KeyCode::Enter);
+            assert_eq!(server.foreground_client_id, Some(2));
+            assert!(server.app.state.integration_inspector.rename.is_none());
+            assert_eq!(server.app.state.mode, app::Mode::IntegrationInspector);
+            assert_eq!(
+                server.app.state.terminals[&terminal_id]
+                    .manual_label
+                    .as_deref(),
+                Some("original")
+            );
+            assert!(input.try_recv().is_err());
+            server.app.state.assert_invariants_for_test();
+        }
+
+        #[tokio::test]
+        async fn targeted_row_headless_dispatch_focus_rename_and_direct_api_share_native_guards() {
+            use crate::api::schema::{Method, PaneRenameParams, Request};
+            use crossterm::event::KeyCode;
+            for action in [
+                "focus",
+                "rename",
+                "stale-draft",
+                "direct-ok",
+                "direct-generation",
+                "direct-exited",
+            ] {
+                let (mut server, mut target, mut input, _) = targeted_server(Instant::now());
+                let pane = server.app.state.workspaces[1].tabs[0].root_pane;
+                let terminal_id = server.app.state.terminal_id_for_pane(1, pane).unwrap();
+                let (_control, render) = connect(&mut server, 1);
+                server.app.state.open_integration_inspector();
+                server.render_and_stream();
+                render.try_recv().unwrap();
+                if action == "focus" {
+                    inspector_key(&mut server, 1, KeyCode::Enter);
+                    assert_eq!(server.app.state.active, Some(1));
+                    assert_eq!(server.app.state.workspaces[1].focused_pane_id(), Some(pane));
+                    assert_eq!(server.app.state.mode, app::Mode::Terminal);
+                } else if action.starts_with("direct-") {
+                    if action == "direct-generation" {
+                        target.runtime_generation = "stale".into();
+                    }
+                    if action == "direct-exited" {
+                        let mut runtime =
+                            server.app.terminal_runtimes.remove(&terminal_id).unwrap();
+                        runtime.test_set_process_exited(true);
+                        server
+                            .app
+                            .terminal_runtimes
+                            .insert(terminal_id.clone(), runtime);
+                    }
+                    let (respond_to, response) = std::sync::mpsc::channel();
+                    server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+                        request: Request {
+                            id: "guarded-headless-rename".into(),
+                            method: Method::PaneRename(PaneRenameParams {
+                                pane_id: server
+                                    .app
+                                    .navigation_target(&terminal_id.to_string())
+                                    .unwrap()
+                                    .pane_id
+                                    .unwrap(),
+                                label: Some("new label".into()),
+                                expected_terminal: Some(target),
+                            }),
+                        },
+                        respond_to,
+                        response_write_complete: None,
+                    });
+                    let response: serde_json::Value =
+                        serde_json::from_str(&response.try_recv().unwrap()).unwrap();
+                    assert_eq!(response["id"], "guarded-headless-rename");
+                    if action == "direct-ok" {
+                        assert_eq!(response["result"]["type"], "pane_info");
+                    } else {
+                        assert_eq!(response["error"]["code"], "terminal_target_changed");
+                    }
+                } else {
+                    inspector_key(&mut server, 1, KeyCode::Char('r'));
+                    assert_eq!(server.app.state.mode, app::Mode::RenamePane);
+                    assert_eq!(server.app.state.name_input, "original");
+                    server.app.state.active = Some(0);
+                    if action == "stale-draft" {
+                        let (runtime, _) =
+                            crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+                        server
+                            .app
+                            .terminal_runtimes
+                            .insert(terminal_id.clone(), runtime);
+                    }
+                    server.app.state.name_input = "new label".into();
+                    inspector_key(&mut server, 1, KeyCode::Enter);
+                    assert_eq!(server.app.state.mode, app::Mode::IntegrationInspector);
+                    assert_eq!(server.app.state.active, Some(0));
+                }
+                assert_eq!(
+                    server.app.state.terminals[&terminal_id]
+                        .manual_label
+                        .as_deref(),
+                    Some(if action == "rename" || action == "direct-ok" {
+                        "new label"
+                    } else {
+                        "original"
+                    }),
+                    "{action}"
+                );
+                assert!(input.try_recv().is_err(), "{action}");
+                server.app.state.assert_invariants_for_test();
+            }
+        }
+
         fn inspector_key(
             server: &mut HeadlessServer,
             client_id: u64,
@@ -4361,6 +4581,281 @@ mod tests {
                     crate::input::TerminalKey::new(code, crossterm::event::KeyModifiers::NONE),
                 )],
             );
+        }
+
+        #[tokio::test]
+        async fn target_binding_continuity_headless_save_allows_metadata_but_rejects_binding_breaks(
+        ) {
+            use crate::api::schema::{
+                IntegrationViewInformation, IntegrationViewPresentation, IntegrationViewStatus,
+            };
+            use crossterm::event::KeyCode;
+            for change in [
+                "metadata",
+                "unrelated",
+                "poll",
+                "target-returned",
+                "row-readded",
+                "target-readded",
+                "expired",
+            ] {
+                let (mut server, _, mut input, owner) = targeted_server(Instant::now());
+                let pane = server.app.state.workspaces[1].tabs[0].root_pane;
+                let terminal = server.app.state.terminal_id_for_pane(1, pane).unwrap();
+                let rows = server
+                    .app
+                    .state
+                    .integration_views
+                    .project(&owner.source, Instant::now())
+                    .unwrap()
+                    .items
+                    .to_vec();
+                let mut frame = ViewReplaceParams {
+                    source: owner.source.clone(),
+                    lease: owner.lease.clone(),
+                    epoch: owner.epoch.clone(),
+                    revision: 2,
+                    items: rows.clone(),
+                };
+                let (_control, render) = connect(&mut server, 1);
+                server.app.state.open_integration_inspector();
+                server.render_and_stream();
+                render.try_recv().unwrap();
+                inspector_key(&mut server, 1, KeyCode::Char('r'));
+                assert_eq!(server.app.state.mode, app::Mode::RenamePane);
+                match change {
+                    "metadata" => {
+                        frame.items[0].label = "Updated human label".into();
+                        frame.items[0].detail = "Updated diagnostics".into();
+                        frame.items[0].information = Some(IntegrationViewInformation {
+                            activity: vec!["Evidence age: 3s".into()],
+                            ..Default::default()
+                        });
+                        frame.items[0].presentation = Some(IntegrationViewPresentation {
+                            label: "updated".into(),
+                            status: Some(IntegrationViewStatus::Success),
+                        });
+                    }
+                    "unrelated" => {
+                        let mut row = rows[0].clone();
+                        row.id = "other-row".into();
+                        row.terminal_target = None;
+                        frame.items.push(row);
+                    }
+                    "poll" => {
+                        server
+                            .app
+                            .state
+                            .integration_views
+                            .poll(&owner, Instant::now())
+                            .unwrap();
+                    }
+                    "target-returned" => {
+                        frame.items[0].terminal_target.as_mut().unwrap().terminal_id =
+                            "another-terminal".into()
+                    }
+                    "row-readded" => frame.items.clear(),
+                    "target-readded" => frame.items[0].terminal_target = None,
+                    "expired" => {
+                        assert!(server
+                            .app
+                            .state
+                            .integration_views
+                            .poll(&owner, Instant::now() + Duration::from_secs(6))
+                            .is_err());
+                        let opened = server
+                            .app
+                            .state
+                            .integration_views
+                            .open(
+                                &ViewOpenParams {
+                                    source: owner.source.clone(),
+                                    version: 4,
+                                },
+                                Instant::now(),
+                            )
+                            .unwrap();
+                        assert_ne!(opened.epoch, owner.epoch);
+                        frame.lease = opened.lease;
+                        frame.epoch = opened.epoch;
+                    }
+                    _ => unreachable!(),
+                }
+                server
+                    .app
+                    .state
+                    .integration_views
+                    .replace(&frame, Instant::now())
+                    .unwrap();
+                if matches!(change, "target-returned" | "row-readded" | "target-readded") {
+                    frame.revision = 3;
+                    frame.items = rows;
+                    server
+                        .app
+                        .state
+                        .integration_views
+                        .replace(&frame, Instant::now())
+                        .unwrap();
+                }
+                server.app.state.name_input = "new manual label".into();
+                inspector_key(&mut server, 1, KeyCode::Enter);
+                let expected = if matches!(change, "metadata" | "unrelated" | "poll") {
+                    "new manual label"
+                } else {
+                    "original"
+                };
+                assert_eq!(
+                    server.app.state.terminals[&terminal]
+                        .manual_label
+                        .as_deref(),
+                    Some(expected),
+                    "{change}"
+                );
+                assert_eq!(server.app.state.active, Some(0));
+                assert!(input.try_recv().is_err());
+                server.app.state.assert_invariants_for_test();
+            }
+        }
+
+        #[tokio::test]
+        async fn integration_rename_ownership_headless_api_focus_then_ordinary_modals_never_reuse_targeted_draft(
+        ) {
+            use crate::api::schema::{Method, PaneTarget, Request, TerminalFocusParams};
+            use crossterm::event::KeyCode;
+            for terminal_focus in [false, true] {
+                for revise_row in [false, true] {
+                    for command in *b"PWT" {
+                        let (mut server, target, mut input, owner) =
+                            targeted_server(Instant::now());
+                        let target_pane = server.app.state.workspaces[1].tabs[0].root_pane;
+                        let target_id = server
+                            .app
+                            .state
+                            .terminal_id_for_pane(1, target_pane)
+                            .unwrap();
+                        let other_pane = server.app.state.workspaces[0].tabs[0].root_pane;
+                        let other_id = server
+                            .app
+                            .state
+                            .terminal_id_for_pane(0, other_pane)
+                            .unwrap();
+                        server
+                            .app
+                            .state
+                            .terminals
+                            .get_mut(&other_id)
+                            .unwrap()
+                            .set_manual_label("other original".into());
+                        let (runtime, mut other_input) =
+                            crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+                        let generation = runtime.runtime_generation().to_owned();
+                        server
+                            .app
+                            .terminal_runtimes
+                            .insert(other_id.clone(), runtime);
+                        let (_control, render) = connect(&mut server, 1);
+                        server.app.state.open_integration_inspector();
+                        server.render_and_stream();
+                        render.try_recv().unwrap();
+                        inspector_key(&mut server, 1, KeyCode::Char('r'));
+                        assert_eq!(server.app.state.mode, app::Mode::RenamePane);
+                        let method = if terminal_focus {
+                            Method::TerminalFocus(TerminalFocusParams {
+                                terminal_id: other_id.to_string(),
+                                expected_runtime_generation: generation,
+                            })
+                        } else {
+                            Method::PaneFocus(PaneTarget {
+                                pane_id: server
+                                    .app
+                                    .navigation_target(&other_id.to_string())
+                                    .unwrap()
+                                    .pane_id
+                                    .unwrap(),
+                            })
+                        };
+                        let (respond_to, response) = std::sync::mpsc::channel();
+                        server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+                            request: Request {
+                                id: "abandon-targeted-modal".into(),
+                                method,
+                            },
+                            respond_to,
+                            response_write_complete: None,
+                        });
+                        let response: serde_json::Value =
+                            serde_json::from_str(&response.try_recv().unwrap()).unwrap();
+                        assert!(response.get("result").is_some(), "{response}");
+                        assert_eq!(server.app.state.mode, app::Mode::Terminal);
+                        assert!(server.app.state.integration_inspector.rename.is_none());
+                        if revise_row {
+                            let now = Instant::now();
+                            server
+                                .app
+                                .state
+                                .integration_views
+                                .replace(
+                                    &ViewReplaceParams {
+                                        source: owner.source,
+                                        lease: owner.lease,
+                                        epoch: owner.epoch,
+                                        revision: 2,
+                                        items: vec![IntegrationViewItem {
+                                            id: "agent".into(),
+                                            label: "Published agent".into(),
+                                            detail: "revised".into(),
+                                            information: None,
+                                            presentation: None,
+                                            terminal_target: Some(target),
+                                        }],
+                                    },
+                                    now,
+                                )
+                                .unwrap();
+                        }
+                        server.handle_client_input_events(
+                            1,
+                            crate::raw_input::parse_raw_input_bytes_sync(&[2, command]),
+                        );
+                        assert_eq!(
+                            server.app.state.mode,
+                            match command {
+                                b'P' => app::Mode::RenamePane,
+                                b'W' => app::Mode::RenameWorkspace,
+                                _ => app::Mode::RenameTab,
+                            }
+                        );
+                        if command == b'P' {
+                            assert_eq!(server.app.state.name_input, "other original");
+                            server.app.state.name_input = "other renamed".into();
+                            inspector_key(&mut server, 1, KeyCode::Enter);
+                        } else {
+                            inspector_key(&mut server, 1, KeyCode::Esc);
+                        }
+                        assert_eq!(server.app.state.mode, app::Mode::Terminal);
+                        assert!(server.app.state.integration_inspector.rename.is_none());
+                        assert_eq!(
+                            server.app.state.terminals[&target_id]
+                                .manual_label
+                                .as_deref(),
+                            Some("original")
+                        );
+                        assert_eq!(
+                            server.app.state.terminals[&other_id]
+                                .manual_label
+                                .as_deref(),
+                            Some(if command == b'P' {
+                                "other renamed"
+                            } else {
+                                "other original"
+                            })
+                        );
+                        assert!(input.try_recv().is_err());
+                        assert!(other_input.try_recv().is_err());
+                        server.app.state.assert_invariants_for_test();
+                    }
+                }
+            }
         }
 
         #[test]
@@ -4618,6 +5113,7 @@ mod tests {
                             epoch: opened.epoch,
                             revision: 1,
                             items: vec![IntegrationViewItem {
+                                terminal_target: None,
                                 information: None,
                                 id: "running".into(),
                                 label: "Working".into(),
@@ -4765,6 +5261,7 @@ mod tests {
                         epoch: owner.epoch.clone(),
                         revision: 1,
                         items: vec![IntegrationViewItem {
+                            terminal_target: None,
                             information: None,
                             id: "item".into(),
                             label: "Working".into(),
@@ -4859,6 +5356,7 @@ mod tests {
                         epoch: owner.epoch.clone(),
                         revision,
                         items: vec![IntegrationViewItem {
+                            terminal_target: None,
                             information: None,
                             id: format!("item-{revision}"),
                             label: format!("revision {revision}"),
@@ -4935,6 +5433,7 @@ mod tests {
                         revision: 1,
                         items: (0..128)
                             .map(|i| IntegrationViewItem {
+                                terminal_target: None,
                                 information: None,
                                 id: format!("item-{i}"),
                                 label: format!("item {i}"),

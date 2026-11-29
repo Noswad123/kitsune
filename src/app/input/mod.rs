@@ -78,7 +78,7 @@ impl App {
         key: TerminalKey,
     ) -> Option<super::TerminalInputTarget> {
         if self.state.mode == Mode::IntegrationInspector {
-            self.state.integration_inspector_key(key.as_key_event());
+            self.handle_integration_inspector_key(key.as_key_event());
             return None;
         }
         if self.state.popup_pane.is_some() {
@@ -119,7 +119,7 @@ impl App {
                 Mode::Navigator => {
                     handle_navigator_key(&mut self.state, &self.terminal_runtimes, key_event)
                 }
-                Mode::IntegrationInspector => self.state.integration_inspector_key(key_event),
+                Mode::IntegrationInspector => self.handle_integration_inspector_key(key_event),
                 Mode::Terminal => unreachable!(),
             },
         }

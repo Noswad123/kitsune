@@ -106,7 +106,7 @@ Legacy `sidebar_section_split` is ignored during decode and is not written as an
 active preference; no ratio-to-collapse conversion occurs. Per-source scroll,
 section focus/window offset and transient render/input captures are not persisted.
 
-External data cannot supply scripts, pane targets, executable callbacks, widgets,
+External data cannot supply scripts, pane aliases, executable callbacks, widgets,
 arbitrary markup or native status icons. Labels/details are escaped and clipped.
 Source attribution is displayed but **is not authentication**.
 
@@ -119,10 +119,45 @@ Focus, query, selection and scroll are client-owned presentation, not source fac
 or persisted authority. Tab/Shift+Tab cycles Sources, Items and Details focus.
 Up/Down or `k`/`j` navigates or scrolls; PageUp/PageDown moves by a page step.
 `/` focuses search. Esc first blurs search, then closes. Source/item clicks only
-inspect and queue no intent. Enter in Items explicitly sends the existing
-`{epoch, revision, item_id}` publisher selection intent; Enter in Details activates
-nothing. There is no native focus, acknowledgement, input, start/resume/cancel,
+inspect and queue no intent. Enter in Items on a v4 targeted row invokes generic
+`terminal.focus` for its exact terminal and runtime generation, focusing its actual
+workspace/tab/pane and leaving the inspector on success. `r` opens the existing
+Rename Pane modal with the manual label prefilled. Search consumes `r` as text.
+Targetless rows (including v1-v3) retain the existing diagnostic
+`{epoch, revision, item_id}` publisher selection intent on Enter and cannot rename;
+the inspector explains that focus/rename is unavailable. Enter in Details activates
+nothing. There is no agent acknowledgement, PTY input, start/resume/cancel,
 private-ID projection, authority bits, publisher styles or injected program.
+
+Both targeted actions require the displayed frame to match the current source,
+owner epoch, revision, full row and unexpired lease **when opening the action**.
+Each lease allocates a fresh epoch, which also serves as its incarnation. Rename
+captures the item identity, continuous terminal-binding token, terminal reference
+and resolved public workspace/tab/pane identities. Save checks the live source/
+epoch, token, exact target and pinned destination, not volatile row metadata or
+the global frame revision. Age/status/label/detail updates and other rows' changes
+therefore do not interrupt typing or redirect the destination.
+
+Binding tokens are server-owned and updated only on accepted frames. They survive
+only continuous publication of the same item ID and exact terminal reference.
+Target omission/change, removal/re-addition, A-to-B-to-A, owner replacement or lease
+expiry invalidates the old draft; a rejected frame cannot alter continuity. Swaps,
+moves, terminal closure/replacement and foreground connection changes also remain
+fenced. Continuity covers accepted view history, not unpublished private source
+transitions. Cancel does not mutate labels; saving blank clears the manual label.
+Opening an ordinary rename dialog clears any abandoned integration draft. An
+integration Save is accepted only by the targeted modal that owns its capture;
+it cannot intercept a later ordinary pane/workspace/tab dialog.
+
+`pane.rename` accepts optional non-null `expected_terminal` with the same strict
+reference shape as `terminal_target`. Existing callers omit it. The serialized
+mutation checks the exact attached terminal, unique attachment, available live
+runtime and matching runtime generation before changing the label or dirtying the
+session. No live agent detection or private Coven receiver query is involved.
+Publishers must qualify targets against their own authoritative bundle and the
+same Kitsune endpoint. An unpublished publisher-side revocation can race an action:
+current view/lease checks and native mutation guards do not independently prove
+that private authority has not changed since publication.
 
 The selected human name appears once in Items, not again in the detail body.
 When `information` is present, Details shows **Attention**, **Current activity**
@@ -173,7 +208,7 @@ the selected dev/Brew payload without weakening Coven's reporter identity checks
 or hardcoding package paths. Later PATH/Arcana selection changes do not redirect
 an active server; restart to select again. A native pathname is not an immutable
 build-generation pin. Discovery never creates state or installs provider hooks.
-See the [doctor contract](../coven/docs/DOCTOR_STATUS_CONTRACT.md).
+See the [doctor contract](../coven/docs/architecture/DOCTOR_STATUS_CONTRACT.md).
 
 Unknown source IDs remain presentation-only. **Compatibility change:** older
 source-only Coven configuration was also presentation-only. Manual publishers can
@@ -198,7 +233,7 @@ not shell strings: absolute executable, 1–64 nonempty arguments, at most 4096 
 per argument/16384 aggregate, no NUL. No PATH, `~` or environment expansion.
 
 For advanced Coven executable/root pinning, the retained
-[managed setup workflow](../coven/docs/NORMAL_AGENT_WORKFLOW.md#example-usage) is:
+[managed setup workflow](../coven/docs/guides/NORMAL_AGENT_WORKFLOW.md#example-usage) is:
 
 ```sh
 coven integration plan
@@ -212,8 +247,8 @@ runtime/reporter argv. Kit supplies its actual API address; Coven bootstraps the
 per-address workspace/receiver privately. No user `init`, socket pinning or
 repeated state-root flags are required. Provider hooks/extensions still require
 explicit setup with `--from-kitsune`; there is no automatic install or native
-policy/trust override. See [setup/undo and manual handoff](../coven/docs/INTEGRATION_SETUP_CONTRACT.md)
-and [versioned provider routes](../coven/docs/PROVIDER_ENVIRONMENT_ROUTES.md).
+policy/trust override. See [setup/undo and manual handoff](../coven/docs/architecture/INTEGRATION_SETUP_CONTRACT.md)
+and [versioned provider routes](../coven/docs/architecture/PROVIDER_ENVIRONMENT_ROUTES.md).
 Existing explicit runtime blocks and setup receipts are never automatically
 migrated to source-only configuration. Source-only startup needs no setup receipt.
 
@@ -268,7 +303,7 @@ Claude last-report bounds and remaining native macOS qualification.
 The `session.snapshot` result's `snapshot.integration_views` advertises:
 
 ```json
-{"version":1,"supported_versions":[1,2,3],"sources":[{"id":"coven","epoch":null},{"id":"build","epoch":null}]}
+{"version":1,"supported_versions":[1,2,3,4],"sources":[{"id":"coven","epoch":null},{"id":"build","epoch":null}]}
 ```
 
 An absent descriptor means unsupported. `sources: []` means no providers configured.
@@ -277,6 +312,9 @@ Each source's `epoch` is null without an active lease; discovery never reveals
 lease tokens. Discover the running server capability, not protocol/package/CLI
 schema version. These are
 additive JSON methods; the binary protocol remains 18.
+No binary wire types change here. The latest-release comparison is unavailable
+(release API returned 404 and local release tags were absent); this is not a
+verified release-baseline comparison.
 The descriptor stays version 1. `supported_versions` is additive; absence means
 v1 only. The version selected at open is pinned for that lease.
 
@@ -284,7 +322,7 @@ All requests use the existing local JSON API, with correlated response IDs:
 
 | Method | Parameters | Successful `result.type` and fields |
 | --- | --- | --- |
-| `integration.view.open` | `source`, `version: 1` or explicitly advertised `2` or `3` | `view_opened`: `lease`, `epoch`, `revision: 0`, `ttl_ms: 5000` |
+| `integration.view.open` | `source`, `version: 1` or explicitly advertised `2`, `3` or `4` | `view_opened`: `lease`, `epoch`, `revision: 0`, `ttl_ms: 5000` |
 | `integration.view.replace` | `source`, `lease`, `epoch`, `revision`, `items` | `view_replaced`: `epoch`, `revision` |
 | `integration.view.poll` | `source`, `lease`, `epoch` | `view_intents`: `epoch`, `revision`, `intents`, `ttl_ms: 5000` |
 | `integration.view.close` | `source`, `lease`, `epoch` | `view_closed` |
@@ -313,6 +351,15 @@ adds the strict, non-null object `information`:
 ```json
 {"id":"opaque-id","label":"Human name","detail":"Diagnostic text","information":{"attention":["Needs review"],"activity":["Last reported working."],"context":["Project: example"]}}
 ```
+
+V4 retains all v3 fields and optionally adds
+`"terminal_target":{"terminal_id":"exact-terminal-id","runtime_generation":"opaque-generation"}`.
+The reference is closed, non-null and requires both strings, each 1-128 UTF-8 bytes
+with whitespace and control characters rejected. Unknown/duplicate fields and
+explicit null are invalid. V1-v3 reject this field atomically without replacing
+the frame or renewing the lease. Target bytes count toward the existing 96 KiB
+aggregate frame budget; row count and previous field budgets are unchanged. This
+is a generic terminal reference, not a socket path or provider-qualified identity.
 
 Only `attention`, `activity` and `context` are allowed, each a string array defaulting
 to `[]` when omitted. Each array has at most four entries; each entry is nonblank,
@@ -405,7 +452,7 @@ age survives query/queue/IPC within one total 1,900 ms budget, not reset at comp
 or replayed as fresh evidence. Other provider profiles remain unchanged.
 
 Coven's normal presenter validates the complete descriptor, sources and advertised
-versions before open/write, chooses the highest explicitly advertised 3, else 2,
+versions before open/write, chooses explicitly advertised 4, else 3, else 2,
 else 1 (absent list means only 1). Malformed advertisement fails before open; uncertain mutation never triggers
 downgrade/retry. Plain publishers, including group present, remain v1. These JSON
 profiles change no binary wire structs or protocol 18.
@@ -516,11 +563,40 @@ in the list, not just first. `--source coven` opens only its own lease; `build` 
 other producers coexist. Expand Coven if needed and select its rows. There is no
 broker, plugin framework, embedded script or mandatory Coven dependency.
 
-See [Coven's contract](../coven/docs/GROUP_PRESENTATION_CONTRACT.md). The sibling link is
+See [Coven's contract](../coven/docs/architecture/GROUP_PRESENTATION_CONTRACT.md). The sibling link is
 documentation only, not a build/runtime dependency. No installed/running app was
 replaced or reconfigured to validate this feature.
 
 ## Validation and remaining transition
+
+### V4 checked pane actions — source validation, 2026-11-29
+
+The paired uncommitted source increment was validated on Linux in isolated
+worktrees. Kitsune's full `just check` passed: strict all-target Clippy, **2,816
+native passes/five existing skips**, 77 maintenance tests, 9 + 6 integration-asset
+tests and eight workflow tests. The regenerated bundled API schema passed its
+currency check. Source tests exercise actual headless input/API dispatch, not only
+the state-only dispatcher. The associated Coven increment passed strict all-target
+Clippy and its full library suite (**1,636 passes/11 ignored**).
+
+Independent review found and closed a stale-modal ownership bug: an abandoned
+integration draft could intercept a later ordinary pane-rename Save. Four added
+regressions reproduced the wrong-pane result before the correction, then passed.
+Seven continuity regressions additionally cover ordinary metadata refreshes during
+rename, source-binding ABA/removal/omission, expiry, and strict displayed-frame
+opening. App and headless Save tests reproduced metadata-refresh rejection before
+the continuity correction. The rereviews found no remaining material findings.
+Full-suite counts include focused regressions; repeated runs/subsets are not additive.
+
+Validation used a temporary official Zig 0.15.2 archive with verified byte size and
+SHA-256, offline locked Rust dependencies, existing Zig packages, bounded build/test
+concurrency and disk-backed scoped outputs. All owned toolchain/build/fixture runs
+were cleaned; the installed default Zig remained 0.17.1. No live panes, configs,
+services, installed binaries, provider sessions or work Mac were changed. Paired
+compatible builds and explicit activation are still required for a running server;
+native macOS/Windows and physical interactive acceptance are not claimed here.
+
+### Earlier qualification and optional interop
 
 Source tests cover peer rendering, fair allocation, compact identity/collisions,
 short-height reachability, independent collapse/scroll, snapshot tolerance, source

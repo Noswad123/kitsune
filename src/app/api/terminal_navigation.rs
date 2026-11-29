@@ -7,17 +7,20 @@ use crate::terminal::TerminalId;
 
 use super::responses::{encode_error, encode_success};
 
-struct NavigationTarget {
-    terminal_id: TerminalId,
-    attachment: Option<(usize, usize, PaneId)>,
-    workspace_id: Option<String>,
-    tab_id: Option<String>,
-    pane_id: Option<String>,
+pub(crate) struct NavigationTarget {
+    pub(crate) terminal_id: TerminalId,
+    pub(crate) attachment: Option<(usize, usize, PaneId)>,
+    pub(crate) workspace_id: Option<String>,
+    pub(crate) tab_id: Option<String>,
+    pub(crate) pane_id: Option<String>,
 }
 
 impl App {
     // Deliberately does not use resolve_terminal_target: that accepts pane/name aliases.
-    fn navigation_target(&self, exact_id: &str) -> Result<NavigationTarget, &'static str> {
+    pub(crate) fn navigation_target(
+        &self,
+        exact_id: &str,
+    ) -> Result<NavigationTarget, &'static str> {
         let terminal_id = self
             .state
             .terminals

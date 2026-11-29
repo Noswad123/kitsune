@@ -122,7 +122,7 @@ impl App {
                     self.suppressed_repeat_keys.remove(&id);
                 } else {
                     self.suppressed_repeat_keys.insert(id);
-                    self.state.integration_inspector_key(key.as_key_event());
+                    self.handle_integration_inspector_key(key.as_key_event());
                 }
                 self.sync_prefix_input_source(previous_mode);
                 self.shutdown_detached_terminal_runtimes();
@@ -610,6 +610,7 @@ mod tests {
             epoch: owner.epoch,
             revision: 1,
             items: vec![IntegrationViewItem {
+                terminal_target: None,
                 information: None,
                 id: "i".into(),
                 label: "Working".into(),
@@ -777,6 +778,7 @@ mod tests {
                     epoch: owner.epoch,
                     revision: 1,
                     items: vec![IntegrationViewItem {
+                        terminal_target: None,
                         information: None,
                         id: "item".into(),
                         label: "external declaration".into(),

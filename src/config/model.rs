@@ -368,7 +368,7 @@ pub struct KeysConfig {
     pub session_recall: BindingConfig,
     /// Open the session navigator. Default: "prefix+g"
     pub goto: BindingConfig,
-    /// Open the session navigator directly in agents-only scope. Default: "prefix+a"
+    /// Open integration details with checked pane focus/rename for associated rows. Default: "prefix+a"
     pub agent_selector: BindingConfig,
     /// Move workspace selection up in navigate mode. Default: "up".
     pub navigate_workspace_up: BindingConfig,

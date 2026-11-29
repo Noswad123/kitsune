@@ -149,6 +149,7 @@ mod tests {
             epoch: owner.epoch.clone(),
             revision: 1,
             items: vec![IntegrationViewItem {
+                terminal_target: None,
                 information: None,
                 id: "item".into(),
                 label: "Label".into(),

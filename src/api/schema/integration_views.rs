@@ -45,6 +45,13 @@ pub struct IntegrationViewItem {
     )]
     #[schemars(with = "IntegrationViewInformation")]
     pub information: Option<IntegrationViewInformation>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    #[schemars(with = "super::TerminalReference")]
+    pub terminal_target: Option<super::TerminalReference>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -59,7 +66,7 @@ pub struct IntegrationViewInformation {
 }
 
 // Missing is neutral; explicit null is malformed, including on legacy leases.
-fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
@@ -135,6 +142,88 @@ pub struct ViewIntents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_reference_is_closed_bounded_nonnullable_and_duplicate_safe() {
+        for invalid in [
+            "null",
+            "{}",
+            r#"{"terminal_id":"t","runtime_generation":null}"#,
+            r#"{"terminal_id":"t","runtime_generation":"g","socket":"private"}"#,
+            r#"{"terminal_id":"t","terminal_id":"other","runtime_generation":"g"}"#,
+            r#"{"terminal_id":"t","runtime_generation":"g","runtime_generation":"other"}"#,
+            r#"{"terminal_id":"","runtime_generation":"g"}"#,
+            r#"{"terminal_id":"t","runtime_generation":"bad token"}"#,
+            r#"{"terminal_id":"t","runtime_generation":"bad\ntext"}"#,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .chain([
+            format!(
+                r#"{{"terminal_id":"{}","runtime_generation":"g"}}"#,
+                "t".repeat(129)
+            ),
+            format!(
+                r#"{{"terminal_id":"t","runtime_generation":"{}"}}"#,
+                "g".repeat(129)
+            ),
+        ]) {
+            for raw in [
+                format!(r#"{{"id":"i","label":"l","detail":"d","terminal_target":{invalid}}}"#),
+                format!(r#"{{"pane_id":"w1:p1","expected_terminal":{invalid}}}"#),
+            ] {
+                if raw.contains("pane_id") {
+                    assert!(
+                        serde_json::from_str::<crate::api::schema::PaneRenameParams>(&raw).is_err(),
+                        "{raw}"
+                    );
+                } else {
+                    assert!(
+                        serde_json::from_str::<IntegrationViewItem>(&raw).is_err(),
+                        "{raw}"
+                    );
+                }
+            }
+        }
+        let target = r#"{"terminal_id":"t","runtime_generation":"g"}"#;
+        for raw in [
+            format!(
+                r#"{{"id":"i","label":"l","detail":"d","terminal_target":{target},"terminal_target":{target}}}"#
+            ),
+            format!(
+                r#"{{"id":"i","label":"l","detail":"d","terminal_target":null,"terminal_target":{target}}}"#
+            ),
+        ] {
+            assert!(serde_json::from_str::<IntegrationViewItem>(&raw).is_err());
+        }
+        assert!(
+            serde_json::from_str::<crate::api::schema::PaneRenameParams>(&format!(
+                r#"{{"pane_id":"p","expected_terminal":{target},"expected_terminal":{target}}}"#
+            ))
+            .is_err()
+        );
+        let legacy: crate::api::schema::PaneRenameParams =
+            serde_json::from_str(r#"{"pane_id":"p","label":"label"}"#).unwrap();
+        assert!(legacy.expected_terminal.is_none());
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("expected_terminal")
+            .is_none());
+        let item: IntegrationViewItem = serde_json::from_str(&format!(
+            r#"{{"id":"i","label":"l","detail":"d","terminal_target":{target}}}"#
+        ))
+        .unwrap();
+        assert_eq!(item.terminal_target.unwrap().runtime_generation, "g");
+        let boundary =
+            serde_json::json!({"terminal_id":"t".repeat(128),"runtime_generation":"g".repeat(128)});
+        assert!(serde_json::from_value::<crate::api::schema::TerminalReference>(boundary).is_ok());
+        assert!(
+            serde_json::from_value::<crate::api::schema::TerminalReference>(
+                serde_json::json!({"terminal_id":"\u{e9}".repeat(65),"runtime_generation":"g"})
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn integration_information_strict_optional_nonnullable_json() {

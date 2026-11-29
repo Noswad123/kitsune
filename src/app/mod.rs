@@ -1482,7 +1482,7 @@ impl App {
                         self.pressed_terminal_keys.remove(&id);
                         if key.kind != crossterm::event::KeyEventKind::Release {
                             self.suppressed_repeat_keys.insert(id);
-                            self.state.integration_inspector_key(key.as_key_event());
+                            self.handle_integration_inspector_key(key.as_key_event());
                         } else {
                             self.suppressed_repeat_keys.remove(&id);
                         }
@@ -1680,7 +1680,7 @@ impl App {
             Mode::Navigator => {
                 input::handle_navigator_key(&mut self.state, &self.terminal_runtimes, key_event);
             }
-            Mode::IntegrationInspector => self.state.integration_inspector_key(key_event),
+            Mode::IntegrationInspector => self.handle_integration_inspector_key(key_event),
             Mode::Terminal => {
                 // Should not be called in terminal mode.
             }
@@ -3846,6 +3846,7 @@ pane_border_inactive = "#802020"
         let pane_rename = crate::api::schema::Request {
             id: "req_3".into(),
             method: crate::api::schema::Method::PaneRename(crate::api::schema::PaneRenameParams {
+                expected_terminal: None,
                 pane_id: "w1:p1".into(),
                 label: Some("logs".into()),
             }),
@@ -4088,6 +4089,7 @@ pane_border_inactive = "#802020"
         let response = app.handle_api_request(crate::api::schema::Request {
             id: "req_pane_rename".into(),
             method: crate::api::schema::Method::PaneRename(crate::api::schema::PaneRenameParams {
+                expected_terminal: None,
                 pane_id: pane_id.clone(),
                 label: Some("reviewer".into()),
             }),
@@ -4114,6 +4116,7 @@ pane_border_inactive = "#802020"
         let response = app.handle_api_request(crate::api::schema::Request {
             id: "req_pane_rename_clear".into(),
             method: crate::api::schema::Method::PaneRename(crate::api::schema::PaneRenameParams {
+                expected_terminal: None,
                 pane_id,
                 label: None,
             }),

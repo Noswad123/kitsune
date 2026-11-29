@@ -776,6 +776,7 @@ impl AppState {
     }
 
     pub(crate) fn settle_terminal_mode_after_focus(&mut self) {
+        self.integration_inspector.rename = None;
         self.mode = Mode::Terminal;
         self.sync_copy_mode_with_focus();
     }

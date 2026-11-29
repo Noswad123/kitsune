@@ -19,6 +19,7 @@ fn publish(
                 epoch: owner.epoch.clone(),
                 revision,
                 items: vec![IntegrationViewItem {
+                    terminal_target: None,
                     id: "same-0".into(),
                     label: "Unique owner name".into(),
                     detail: "private diagnostic needle ".repeat(16),

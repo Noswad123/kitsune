@@ -28,6 +28,27 @@ pub(crate) struct Inspector {
     expanded: bool,
     pub(crate) computed: Option<Capture>,
     pub(crate) displayed: Option<Capture>,
+    pub(crate) rename: Option<RenameDraft>,
+    notice: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RowPin {
+    source: String,
+    epoch: String,
+    row: IntegrationViewItem,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RenameDraft {
+    source: String,
+    epoch: String,
+    item: String,
+    binding_revision: u64,
+    pub(crate) target: crate::api::schema::TerminalReference,
+    pub(crate) workspace_id: String,
+    pub(crate) tab_id: String,
+    pub(crate) pane_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +111,12 @@ fn wrapped(value: &str, width: u16) -> Vec<String> {
 }
 
 impl AppState {
+    pub(crate) fn integration_rename_modal_active(&self) -> bool {
+        self.mode == Mode::RenamePane
+            && self.rename_pane_target.is_none()
+            && self.integration_inspector.rename.is_some()
+    }
+
     fn inspector_sources(&self, now: Instant) -> Vec<Source> {
         self.integration_views
             .descriptor(now)
@@ -217,6 +244,9 @@ impl AppState {
                 .find(|item| Some(&item.id) == i.item.as_ref() && matches_query(item, &i.query))
         });
         let mut detail_lines = Vec::new();
+        if let Some(notice) = &i.notice {
+            detail_lines.extend(wrapped(notice, details.width));
+        }
         let mut expander_hit = None;
         let structured = selected.is_some_and(|item| item.information.is_some());
         if let Some(item) = selected {
@@ -281,6 +311,14 @@ impl AppState {
                 detail_lines.extend(wrapped("Details", details.width));
                 detail_lines.extend(wrapped(&item.detail, details.width));
             }
+            detail_lines.extend(wrapped(
+                if item.terminal_target.is_some() {
+                    "Enter: focus terminal; r: rename pane (live target required)."
+                } else {
+                    "Focus/rename unavailable: no terminal target supplied. Enter: diagnostic selection."
+                },
+                details.width,
+            ));
         } else {
             detail_lines.extend(wrapped(
                 if sources.is_empty() {
@@ -316,6 +354,9 @@ impl AppState {
     }
 
     pub(crate) fn compute_integration_inspector(&mut self, area: Rect, now: Instant) {
+        if !self.integration_rename_modal_active() {
+            self.integration_inspector.rename = None;
+        }
         if self.mode != Mode::IntegrationInspector {
             self.integration_inspector.computed = None;
             self.integration_inspector.displayed = None;
@@ -385,6 +426,41 @@ impl AppState {
         (self.mode == Mode::IntegrationInspector
             && *displayed == self.inspector_capture(displayed.viewport, now))
         .then_some(displayed)
+    }
+
+    pub(crate) fn inspector_row_pin(&self, now: Instant) -> Option<RowPin> {
+        let c = self.inspector_current_capture(now)?;
+        if c.search || c.focus != 1 {
+            return None;
+        }
+        let source = c
+            .sources
+            .iter()
+            .find(|s| Some(&s.id) == c.source.as_ref())?;
+        let id = c.item.as_ref()?;
+        if !c.source_hits.iter().any(|(_, id)| id == &source.id)
+            || !c.item_hits.iter().any(|(_, hit)| hit == id)
+        {
+            return None;
+        }
+        Some(RowPin {
+            source: source.id.clone(),
+            epoch: source.epoch.clone()?,
+            row: source.items.iter().find(|row| &row.id == id)?.clone(),
+        })
+    }
+
+    fn inspector_binding_current(&self, draft: &RenameDraft, now: Instant) -> bool {
+        self.integration_inspector.source.as_ref() == Some(&draft.source)
+            && self.integration_inspector.epoch.as_ref() == Some(&draft.epoch)
+            && self.integration_inspector.item.as_ref() == Some(&draft.item)
+            && self.integration_views.target_binding_revision(
+                &draft.source,
+                &draft.epoch,
+                &draft.item,
+                &draft.target,
+                now,
+            ) == Some(draft.binding_revision)
     }
 
     #[cfg(test)]
@@ -647,6 +723,141 @@ impl AppState {
     }
 }
 
+impl crate::app::App {
+    pub(crate) fn handle_integration_inspector_key(&mut self, key: KeyEvent) {
+        let action = !self.state.integration_inspector.search
+            && !key.modifiers.intersects(
+                crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT,
+            )
+            && matches!(key.code, KeyCode::Enter | KeyCode::Char('r'));
+        if !action {
+            self.state.integration_inspector_key(key);
+            return;
+        }
+        let now = Instant::now();
+        let Some(pin) = self.state.inspector_row_pin(now) else {
+            return;
+        };
+        let Some(target) = pin.row.terminal_target.clone() else {
+            if key.code == KeyCode::Enter {
+                self.state.inspector_activate(now);
+                return;
+            }
+            self.state.integration_inspector.notice =
+                Some("Focus/rename unavailable: source supplied no terminal target".into());
+            return;
+        };
+        if key.code == KeyCode::Enter {
+            let response = self.dispatch_runtime_mutation(
+                "tui.integration.focus",
+                crate::api::schema::Method::TerminalFocus(
+                    crate::api::schema::TerminalFocusParams {
+                        terminal_id: target.terminal_id,
+                        expected_runtime_generation: target.runtime_generation,
+                    },
+                ),
+            );
+            if let Ok(error) = serde_json::from_str::<crate::api::schema::ErrorResponse>(&response)
+            {
+                self.state.integration_inspector.notice = Some(error.error.message);
+            }
+            return;
+        }
+        let Some(binding_revision) = self.state.integration_views.target_binding_revision(
+            &pin.source,
+            &pin.epoch,
+            &pin.row.id,
+            &target,
+            now,
+        ) else {
+            return;
+        };
+        let Ok(resolved) = self.navigation_target(&target.terminal_id) else {
+            self.state.integration_inspector.notice =
+                Some("Rename unavailable: terminal target is missing or ambiguous".into());
+            return;
+        };
+        if resolved.attachment.is_none() {
+            self.state.integration_inspector.notice =
+                Some("Rename unavailable: terminal is detached".into());
+            return;
+        }
+        if !self
+            .terminal_runtimes
+            .get(&resolved.terminal_id)
+            .is_some_and(|runtime| {
+                !runtime.process_exited()
+                    && runtime.runtime_generation() == target.runtime_generation
+            })
+        {
+            self.state.integration_inspector.notice =
+                Some("Rename unavailable: terminal incarnation is not live".into());
+            return;
+        }
+        let (Some(workspace_id), Some(tab_id), Some(pane_id)) =
+            (resolved.workspace_id, resolved.tab_id, resolved.pane_id)
+        else {
+            return;
+        };
+        self.state.name_input = self
+            .state
+            .terminals
+            .get(&resolved.terminal_id)
+            .and_then(|t| t.manual_label.clone())
+            .unwrap_or_default();
+        self.state.name_input_replace_on_type = false;
+        self.state.rename_pane_target = None;
+        self.state.creating_new_tab = false;
+        self.state.requested_new_tab_name = None;
+        self.state.pending_workspace_create_cwd = None;
+        self.state.integration_inspector.rename = Some(RenameDraft {
+            source: pin.source,
+            epoch: pin.epoch,
+            item: pin.row.id,
+            binding_revision,
+            target,
+            workspace_id,
+            tab_id,
+            pane_id,
+        });
+        self.state.mode = Mode::RenamePane;
+    }
+
+    pub(crate) fn save_integration_rename(&mut self, label: String) -> bool {
+        if !self.state.integration_rename_modal_active() {
+            return false;
+        }
+        let Some(draft) = self.state.integration_inspector.rename.take() else {
+            return false;
+        };
+        let current = self.state.inspector_binding_current(&draft, Instant::now())
+            && self
+                .navigation_target(&draft.target.terminal_id)
+                .is_ok_and(|resolved| {
+                    resolved.workspace_id.as_ref() == Some(&draft.workspace_id)
+                        && resolved.tab_id.as_ref() == Some(&draft.tab_id)
+                        && resolved.pane_id.as_ref() == Some(&draft.pane_id)
+                });
+        if !current {
+            self.state.integration_inspector.notice =
+                Some("Rename rejected: integration binding or pane identity changed".into());
+            return true;
+        }
+        let response = self.runtime_pane_rename(
+            "tui.integration.rename",
+            crate::api::schema::PaneRenameParams {
+                pane_id: draft.pane_id,
+                label: Some(label),
+                expected_terminal: Some(draft.target),
+            },
+        );
+        if let Ok(error) = serde_json::from_str::<crate::api::schema::ErrorResponse>(&response) {
+            self.state.integration_inspector.notice = Some(error.error.message);
+        }
+        true
+    }
+}
+
 fn running(item: &IntegrationViewItem) -> bool {
     item.presentation
         .as_ref()
@@ -699,10 +910,26 @@ pub(super) fn render(app: &AppState, frame: &mut Frame) {
         );
     let inner = block.inner(c.area);
     frame.render_widget(block, c.area);
+    let targeted = c
+        .sources
+        .iter()
+        .find(|source| Some(&source.id) == c.source.as_ref())
+        .and_then(|source| {
+            source
+                .items
+                .iter()
+                .find(|item| Some(&item.id) == c.item.as_ref())
+        })
+        .is_some_and(|item| item.terminal_target.is_some());
     for (n, value) in [
         format!(
-            "Tab: {}  / search  Enter: activate  Esc: close",
-            ["Sources", "Items", "Details"][c.focus as usize]
+            "Tab: {}  / search  {}  Esc: close",
+            ["Sources", "Items", "Details"][c.focus as usize],
+            if targeted {
+                "Enter: focus  r: rename"
+            } else {
+                "Enter: select  r: unavailable"
+            },
         ),
         format!("{}{}", if c.search { "/ " } else { "Filter: " }, c.query),
     ]
@@ -784,6 +1011,9 @@ pub(super) fn render(app: &AppState, frame: &mut Frame) {
 mod profile_tests;
 
 #[cfg(test)]
+mod target_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::schema::{
@@ -807,6 +1037,7 @@ mod tests {
                         .into_iter()
                         .enumerate()
                         .map(|(n, label)| IntegrationViewItem {
+                            terminal_target: None,
                             information: None,
                             id: format!("session-hash-{n}"),
                             label: label.into(),
@@ -924,6 +1155,7 @@ mod tests {
                     revision,
                     items: (0..24)
                         .map(|n| IntegrationViewItem {
+                            terminal_target: None,
                             information: None,
                             id: format!("same-{n}"),
                             label: format!("Item {n}"),
