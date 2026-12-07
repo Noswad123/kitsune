@@ -86,6 +86,7 @@ fn run_inner(
             state.info.expected_incarnation = runtime.incarnation.clone();
         }
         state.revision();
+        state.metadata_changed();
     }
     if runtime.incarnation == parent {
         return Err(error(
@@ -130,6 +131,7 @@ fn run_inner(
         state.inventory_revision += 1;
         state.refreshing = false;
         state.revision();
+        state.metadata_changed();
     }
     wake.signal();
     if cancelled.load(Ordering::Acquire) {
@@ -408,6 +410,8 @@ fn run_inner(
                             "diff changed geometry without full baseline",
                         ));
                     }
+                    let metadata_changed = state.info.observed_geometry != Some(observed)
+                        || (full && !state.info.cache_valid);
                     state.info.observed_geometry = Some(observed);
                     if full {
                         state.clear_cache();
@@ -428,6 +432,7 @@ fn run_inner(
                     {
                         state.clear_cache();
                         state.phase(AttachmentPhase::Resyncing);
+                        state.metadata_changed();
                         // Do not restart this deadline on further diffs.
                         if resync_deadline.is_none() {
                             let now = Instant::now();
@@ -461,8 +466,11 @@ fn run_inner(
                         state.info.last_cursor = Some(cursor);
                         state.revision();
                     }
+                    if metadata_changed {
+                        state.metadata_changed();
+                    }
+                    state.frame_changed();
                     drop(state);
-                    wake.signal();
                 }
                 OutputMessage::Mode {
                     mouse_capture,
@@ -470,12 +478,16 @@ fn run_inner(
                     prefix_input_source,
                 } if ready => {
                     let mut state = lock(&shared);
-                    state.info.modes = AttachmentModes {
+                    let modes = AttachmentModes {
                         mouse_capture,
                         kitty_report_all,
                         prefix_input_source,
                     };
-                    state.revision();
+                    if state.info.modes != modes {
+                        state.info.modes = modes;
+                        state.revision();
+                        state.metadata_changed();
+                    }
                     drop(state);
                     wake.signal();
                 }

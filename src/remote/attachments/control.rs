@@ -24,7 +24,7 @@ fn refresh(endpoint: &Endpoint, shared: &Mutex<Shared>, cancelled: &AtomicBool) 
     let result = describe(endpoint, cancelled);
     let mut state = lock(shared);
     state.inventory_revision += 1;
-    match result {
+    let result = match result {
         Ok(runtime) => {
             if runtime.incarnation != state.info.expected_incarnation
                 || runtime.session != state.info.session
@@ -37,6 +37,7 @@ fn refresh(endpoint: &Endpoint, shared: &Mutex<Shared>, cancelled: &AtomicBool) 
                 state.info.error = Some(e.clone());
                 state.phase(AttachmentPhase::Closing);
                 cancelled.store(true, Ordering::Release);
+                state.metadata_changed();
                 return Err(e);
             }
             state.runtime = Some(runtime);
@@ -55,7 +56,9 @@ fn refresh(endpoint: &Endpoint, shared: &Mutex<Shared>, cancelled: &AtomicBool) 
             state.inventory_error = Some(e.clone());
             Err(e)
         }
-    }
+    };
+    state.metadata_changed();
+    result
 }
 
 pub(super) fn run(
@@ -80,10 +83,12 @@ pub(super) fn run(
                     .focus
                     .iter_mut()
                     .find(|s| s.operation.operation_id == id);
-                status.map(|status| {
+                let job = status.map(|status| {
                     status.state = AttachmentFocusState::Running;
                     Some(status.clone())
-                })
+                });
+                state.metadata_changed();
+                job
             } else if state.refresh_requested
                 || state
                     .control_completed
@@ -91,6 +96,7 @@ pub(super) fn run(
             {
                 state.refresh_requested = false;
                 state.refreshing = true;
+                state.metadata_changed();
                 Some(None)
             } else {
                 None
@@ -162,6 +168,7 @@ pub(super) fn run(
                     state.fence = None;
                     state.input_gate_closed = false;
                 }
+                state.metadata_changed();
             }
             wake.signal();
             // ACK is already terminal. Describe failure/cancellation only affects
@@ -176,6 +183,7 @@ pub(super) fn run(
             let mut state = lock(&shared);
             state.refreshing = false;
             state.control_completed = Some(Instant::now());
+            state.metadata_changed();
         }
         wake.signal();
     }

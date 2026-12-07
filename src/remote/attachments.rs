@@ -64,6 +64,8 @@ fn geometry(cols: u16, rows: u16) -> Outcome<AttachmentGeometry> {
 }
 
 struct Shared {
+    wake: Wake,
+    frame_pending: bool,
     info: AttachmentInfo,
     frames: VecDeque<AttachmentFrame>,
     cache_bytes: usize,
@@ -136,7 +138,16 @@ impl Shared {
     fn revision(&mut self) {
         self.info.status_revision += 1;
     }
+    fn metadata_changed(&self) {
+        self.wake.metadata_changed();
+    }
+    fn frame_changed(&mut self) {
+        self.frame_pending = true;
+        self.wake.signal();
+    }
     fn clear_cache(&mut self) {
+        // Full-frame replacement is atomic under this lock; callers publish the
+        // final validity, not this transient empty cache.
         self.frames.clear();
         self.cache_bytes = 0;
         self.info.cache_valid = false;
@@ -145,9 +156,10 @@ impl Shared {
     }
     fn phase(&mut self, phase: AttachmentPhase) {
         // Cancellation is authoritative even if a receipt/frame races with close.
-        if self.info.phase != AttachmentPhase::Closing {
+        if self.info.phase != AttachmentPhase::Closing && self.info.phase != phase {
             self.info.phase = phase;
             self.revision();
+            self.metadata_changed();
         }
     }
 }
@@ -160,14 +172,16 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 
 #[derive(Clone)]
 struct Wake {
-    dirty: Arc<AtomicBool>,
+    metadata_pending: Arc<AtomicBool>,
     notify: Arc<Notify>,
 }
 impl Wake {
     fn signal(&self) {
-        if !self.dirty.swap(true, Ordering::AcqRel) {
-            self.notify.notify_one();
-        }
+        self.notify.notify_one();
+    }
+    fn metadata_changed(&self) {
+        self.metadata_pending.store(true, Ordering::Release);
+        self.signal();
     }
 }
 
@@ -208,20 +222,46 @@ pub(crate) struct Manager {
     #[cfg(test)]
     ssh_program: Option<std::path::PathBuf>,
 }
+
+/// Coalesced runtime changes, bounded by the manager's retained entries.
+#[derive(Default)]
+pub(crate) struct Changes {
+    pub(crate) metadata_changed: bool,
+    pub(crate) pending_frames: Vec<AttachmentTarget>,
+}
 impl Manager {
-    pub(crate) fn new(
-        parent_incarnation: String,
-        dirty: Arc<AtomicBool>,
-        notify: Arc<Notify>,
-    ) -> Self {
+    pub(crate) fn new(parent_incarnation: String, notify: Arc<Notify>) -> Self {
         Self {
             parent_incarnation,
             entries: Vec::new(),
             generation: 0,
-            wake: Wake { dirty, notify },
+            wake: Wake {
+                metadata_pending: Arc::new(AtomicBool::new(false)),
+                notify,
+            },
             claims: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             ssh_program: None,
+        }
+    }
+
+    /// Consume before taking presentation snapshots. Publications racing with a
+    /// snapshot remain pending for the next turn; this is not a delivery ACK.
+    pub(crate) fn take_changes(&self) -> Changes {
+        let metadata_changed = self.wake.metadata_pending.swap(false, Ordering::AcqRel);
+        let mut pending_frames = Vec::new();
+        for entry in &self.entries {
+            let mut state = lock(&entry.shared);
+            if std::mem::take(&mut state.frame_pending) {
+                pending_frames.push(AttachmentTarget {
+                    attachment_id: state.info.attachment_id.clone(),
+                    generation: state.info.generation,
+                });
+            }
+        }
+        Changes {
+            metadata_changed,
+            pending_frames,
         }
     }
 
@@ -332,6 +372,8 @@ impl Manager {
             error: None,
         };
         let shared = Arc::new(Mutex::new(Shared {
+            wake: self.wake.clone(),
+            frame_pending: false,
             info: info.clone(),
             frames: VecDeque::new(),
             cache_bytes: 0,
@@ -421,6 +463,7 @@ impl Manager {
         }
         entry.control = control.ok();
         self.entries.push(entry);
+        self.wake.metadata_changed();
         // Always return the allocated Opening receipt, even if discovery completed immediately.
         Ok(info)
     }
@@ -468,6 +511,7 @@ impl Manager {
         }
         if !state.refreshing {
             state.refresh_requested = true;
+            state.metadata_changed();
         }
         Ok(state.inventory())
     }
@@ -554,6 +598,7 @@ impl Manager {
             error: None,
         });
         state.trim_focus();
+        state.metadata_changed();
         Ok(operation)
     }
 
@@ -633,6 +678,7 @@ impl Manager {
         if entry.worker.is_some() && state.info.phase != AttachmentPhase::Closing {
             state.info.phase = AttachmentPhase::Closing;
             state.revision();
+            state.metadata_changed();
         }
         Ok(state.info.clone())
     }
@@ -703,9 +749,12 @@ impl Manager {
                 "attachment is closing or terminal",
             ));
         }
-        state.info.requested_geometry = requested;
+        if state.info.requested_geometry != requested {
+            state.info.requested_geometry = requested;
+            state.revision();
+            state.metadata_changed();
+        }
         state.resize = Some(requested);
-        state.revision();
         Ok(state.info.clone())
     }
     pub(crate) fn read(&self, params: AttachmentReadParams) -> Outcome<ResponseResult> {
@@ -779,6 +828,7 @@ impl Manager {
                     "control worker ended unexpectedly",
                 ));
                 state.phase(AttachmentPhase::Closing);
+                state.metadata_changed();
             }
             if entry.worker.as_ref().is_some_and(JoinHandle::is_finished)
                 && entry.control.as_ref().is_none_or(JoinHandle::is_finished)
@@ -833,10 +883,12 @@ impl Manager {
                     }
                 }
                 state.revision();
+                state.metadata_changed();
                 release_claims(&self.claims, &state.info.attachment_id);
                 entry.terminal_at = Some(now);
             }
         }
+        let retained = self.entries.len();
         self.entries.retain(|entry| {
             entry
                 .terminal_at
@@ -859,6 +911,9 @@ impl Manager {
             {
                 self.entries.remove(index);
             }
+        }
+        if self.entries.len() != retained {
+            self.wake.metadata_changed();
         }
     }
     pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {

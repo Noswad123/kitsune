@@ -784,6 +784,16 @@ impl App {
         }
     }
 
+    /// Consume before preparation; later publications belong to the next turn.
+    pub(crate) fn consume_attachment_changes(&self) -> bool {
+        let changes = self.attachments.take_changes();
+        changes.metadata_changed
+            || (!self.state.embedded_app
+                && matches!(&self.state.managed_view.presentation.content,
+                    SelectedContent::Managed(selected)
+                        if changes.pending_frames.contains(&selected.target)))
+    }
+
     /// Bounded cached work only; neither inventory nor focus status performs network I/O here.
     pub(crate) fn prepare_managed_view(&mut self, resize: bool) {
         let source = self.state.managed_view.source;
@@ -1070,6 +1080,8 @@ fn runtime_id(info: &AttachmentInfo, runtime: &RuntimeDescription) -> RuntimeId 
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, unix))]
+pub(crate) use tests::live::Fixture as TestAttachmentFixture;
 
 pub(crate) fn connect_rects(area: Rect) -> ([Rect; 3], Rect, Rect) {
     let popup = crate::ui::centered_popup_rect(area, 64, 13).unwrap_or(area);

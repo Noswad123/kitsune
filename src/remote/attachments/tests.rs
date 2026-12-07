@@ -1,11 +1,7 @@
 use super::*;
 
 fn manager() -> Manager {
-    Manager::new(
-        "parent".into(),
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(Notify::new()),
-    )
+    Manager::new("parent".into(), Arc::new(Notify::new()))
 }
 fn params(owner: &str) -> AttachmentOpenParams {
     AttachmentOpenParams {
@@ -134,6 +130,8 @@ fn synthetic(manager: &mut Manager) -> AttachmentInfo {
     manager.entries.push(Entry {
         endpoint: Endpoint::new("fixture".into(), "remote".into(), "kitsune".into()).unwrap(),
         shared: Arc::new(Mutex::new(Shared {
+            wake: manager.wake.clone(),
+            frame_pending: false,
             info: info.clone(),
             frames,
             cache_bytes: 2048,
@@ -164,6 +162,139 @@ fn synthetic(manager: &mut Manager) -> AttachmentInfo {
         terminal_at: None,
     });
     info
+}
+
+impl Manager {
+    pub(crate) fn test_insert_attachment(&mut self) -> AttachmentTarget {
+        let info = synthetic(self);
+        self.wake.metadata_changed();
+        target(&info)
+    }
+
+    pub(crate) fn test_publish_frame(&self, target: &AttachmentTarget) {
+        let mut state = lock(
+            &self
+                .entry(&target.attachment_id, target.generation)
+                .unwrap()
+                .shared,
+        );
+        state.phase(AttachmentPhase::Ready);
+        state.revision();
+        state.frame_changed();
+    }
+}
+
+#[test]
+fn changes_coalesce_frames_without_same_phase_metadata() {
+    let mut manager = manager();
+    let target = manager.test_insert_attachment();
+    assert!(manager.take_changes().metadata_changed);
+    let revision = manager.inspect(&target).unwrap().status_revision;
+    lock(&manager.entries[0].shared).phase(AttachmentPhase::Ready);
+    assert_eq!(manager.inspect(&target).unwrap().status_revision, revision);
+    for _ in 0..1000 {
+        manager.test_publish_frame(&target);
+    }
+    let changes = manager.take_changes();
+    assert!(!changes.metadata_changed);
+    assert_eq!(changes.pending_frames, vec![target]);
+    assert!(manager.take_changes().pending_frames.is_empty());
+    assert!(!manager.take_changes().metadata_changed);
+}
+
+#[test]
+fn consume_before_snapshot_does_not_ack_later_metadata_or_frames() {
+    let mut manager = manager();
+    let target = manager.test_insert_attachment();
+    assert!(manager.take_changes().metadata_changed);
+    // Producer commits between consumption and snapshot/preparation.
+    manager.test_publish_frame(&target);
+    lock(&manager.entries[0].shared).phase(AttachmentPhase::Resyncing);
+    manager.inspect(&target).unwrap();
+    let changes = manager.take_changes();
+    assert!(changes.metadata_changed);
+    assert_eq!(changes.pending_frames, vec![target]);
+    assert!(!manager.take_changes().metadata_changed);
+}
+
+#[test]
+fn take_changes_racing_locked_commit_keeps_metadata_for_next_turn() {
+    let mut manager = manager();
+    let target = manager.test_insert_attachment();
+    manager.take_changes();
+    let shared = manager.entries[0].shared.clone();
+    let mut state = lock(&shared);
+    manager.wake.metadata_changed();
+    // Holding the entry lock lets consumption swap metadata before it can see
+    // the producer's new frame. The new metadata must remain latched afterward.
+    std::thread::scope(|scope| {
+        let consumer = scope.spawn(|| manager.take_changes());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while manager.wake.metadata_pending.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        state.phase(AttachmentPhase::Resyncing);
+        state.frame_changed();
+        drop(state);
+        let first = consumer.join().unwrap();
+        let second = manager.take_changes();
+        assert!(first.metadata_changed);
+        assert!(second.metadata_changed);
+        assert_eq!(first.pending_frames, vec![target]);
+    });
+}
+
+#[test]
+fn joined_terminal_outcome_and_cancelled_focus_publish_metadata_without_worker_wake() {
+    for failed in [false, true] {
+        let mut manager = manager();
+        let target = manager.test_insert_attachment();
+        let operation = AttachmentOperationRef {
+            target: target.clone(),
+            operation_id: "cancelled".into(),
+        };
+        {
+            let mut state = lock(&manager.entries[0].shared);
+            state.info.phase = AttachmentPhase::Closing;
+            state.pending_focus = Some(operation.operation_id.clone());
+            state.focus.push_back(AttachmentFocusStatus {
+                operation: operation.clone(),
+                expected_incarnation: "owner".into(),
+                workspace_id: "w1".into(),
+                state: AttachmentFocusState::Running,
+                error: None,
+            });
+        }
+        // No ClosingOnDrop and no Wake: only the production poll can publish.
+        manager.entries[0].worker = Some(std::thread::spawn(move || {
+            if failed {
+                Err(error("fixture_failure", "failed"))
+            } else {
+                Ok(())
+            }
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !manager.entries[0].worker.as_ref().unwrap().is_finished() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        manager.take_changes();
+        manager.poll();
+        assert!(manager.take_changes().metadata_changed);
+        assert_eq!(
+            manager.inspect(&target).unwrap().phase,
+            if failed {
+                AttachmentPhase::Failed
+            } else {
+                AttachmentPhase::Closed
+            }
+        );
+        let status = manager.focus_status(&operation).unwrap();
+        assert_eq!(status.state, AttachmentFocusState::Failed);
+        assert_eq!(status.error.unwrap().code, "attachment_closed");
+        assert!(!manager.take_changes().metadata_changed);
+    }
 }
 
 #[test]
@@ -215,6 +346,9 @@ fn focus_history_retains_only_32_terminal_statuses_and_latest_pending() {
                 })
                 .unwrap(),
         );
+        let changes = manager.take_changes();
+        assert!(changes.metadata_changed);
+        assert!(changes.pending_frames.is_empty());
     }
     let state = lock(&manager.entries[0].shared);
     assert_eq!(state.focus.len(), 33);
@@ -464,11 +598,13 @@ fn terminal_retention_is_bounded_and_expired_metadata_is_removed() {
     }
     manager.poll();
     assert_eq!(manager.entries.len(), MAX_TERMINAL);
+    assert!(manager.take_changes().metadata_changed);
     for entry in &mut manager.entries {
         entry.terminal_at = Some(Instant::now() - RETENTION);
     }
     manager.poll();
     assert!(manager.entries.is_empty());
+    assert!(manager.take_changes().metadata_changed);
 }
 
 #[test]
@@ -531,7 +667,7 @@ fn closing_precedes_blocked_cleanup_and_terminal_state_requires_finished_worker_
             }
         }));
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(manager.wake.dirty.load(Ordering::Acquire));
+        assert!(manager.take_changes().metadata_changed);
         assert!(!manager.entries[0].worker.as_ref().unwrap().is_finished());
         manager.poll();
         let closing = manager.inspect(&target).unwrap();
@@ -589,6 +725,7 @@ fn closing_precedes_blocked_cleanup_and_terminal_state_requires_finished_worker_
             AttachmentPhase::Closing
         );
         manager.poll();
+        assert!(manager.take_changes().metadata_changed);
         let terminal = manager.inspect(&target).unwrap();
         assert_eq!(
             terminal.phase,
@@ -624,7 +761,7 @@ fn cleanup_guard_preserves_an_explicit_closing_phase_without_extra_revision_or_w
         lock(&manager.entries[0].shared).info.status_revision,
         revision
     );
-    assert!(!manager.wake.dirty.load(Ordering::Acquire));
+    assert!(!manager.take_changes().metadata_changed);
 }
 
 #[cfg(unix)]
@@ -1265,6 +1402,44 @@ mod processes {
             cols: 80,
             rows: 24,
         }
+    }
+
+    #[test]
+    fn repeated_same_geometry_full_frames_publish_frames_not_metadata() {
+        let fixture = Fixture::new();
+        let mut manager = manager();
+        fixture.install(&mut manager);
+        let opened = manager.connect(connect_params("fixture")).unwrap();
+        let target = target(&opened);
+        wait(&mut manager, &target, AttachmentPhase::Ready);
+        // Hold auxiliary refresh in flight so only the real stream worker can
+        // publish while repeated full frames arrive at unchanged geometry.
+        std::fs::write(fixture.root.join("block-describe"), "").unwrap();
+        manager.refresh(&target).unwrap();
+        until(&mut manager, |_| {
+            fixture.root.join("describe-running").exists()
+        });
+        manager.take_changes();
+        for _ in 0..4 {
+            let before = manager.inspect(&target).unwrap().last_cursor;
+            manager
+                .resize(AttachmentResizeParams {
+                    attachment_id: target.attachment_id.clone(),
+                    generation: target.generation,
+                    cols: 80,
+                    rows: 24,
+                })
+                .unwrap();
+            until(&mut manager, |manager| {
+                manager.inspect(&target).unwrap().last_cursor != before
+            });
+            let changes = manager.take_changes();
+            assert!(!changes.metadata_changed);
+            assert_eq!(changes.pending_frames, vec![target.clone()]);
+        }
+        manager.close(&target).unwrap();
+        wait(&mut manager, &target, AttachmentPhase::Closed);
+        fixture.assert_reaped();
     }
 
     #[test]

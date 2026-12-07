@@ -711,7 +711,6 @@ impl App {
             last_api_notification_at: None,
             attachments: crate::remote::attachments::Manager::new(
                 state.runtime_incarnation.clone(),
-                render_dirty.clone(),
                 render_notify.clone(),
             ),
             state,
@@ -1013,13 +1012,15 @@ impl App {
             self.sync_host_mouse_capture(&mut host_mouse_capture_active)?;
             self.sync_host_keyboard_report_all(&mut host_keyboard_report_all_active)?;
 
+            needs_render |= self.consume_attachment_changes();
             if needs_render && self.can_render_now(now) {
+                // Clear producer work before snapshots, never after preparation.
+                self.render_dirty.swap(false, Ordering::AcqRel);
                 self.prepare_managed_view(true);
                 let managed_content = self.state.managed_active();
                 if managed_content != rendered_managed_content {
                     self.request_repaint();
                 }
-                self.render_dirty.swap(false, Ordering::AcqRel);
                 let _sync_output = SyncOutputGuard::begin()?;
                 if self.full_redraw_pending {
                     for cell in &mut terminal.current_buffer_mut().content {

@@ -691,6 +691,12 @@ impl HeadlessServer {
             self.app
                 .sync_headless_animation_timer(now, self.has_app_client());
 
+            if self.consume_attachment_changes() {
+                needs_render = true;
+                needs_full_render = true;
+                needs_graphics_render = false;
+            }
+
             // 7. Render virtually and stream frames.
             if needs_render && self.app.can_render_now(now) {
                 crate::render_prof::event("render.attempt");
@@ -3412,6 +3418,20 @@ impl HeadlessServer {
             retained_success!("sent");
         }
         retained_fallback!("send_failed");
+    }
+
+    /// Classify after poll/API/scheduled mutations and before the retained gate.
+    /// Frame audiences include background App clients, but never embedded views.
+    fn consume_attachment_changes(&self) -> bool {
+        let changes = self.app.attachments.take_changes();
+        changes.metadata_changed
+            || self.clients.values().any(|client| {
+                client.is_full_app_client()
+                    && !client.embedded_app
+                    && matches!(&client.presentation.content,
+                        crate::app::managed_view::SelectedContent::Managed(selected)
+                            if changes.pending_frames.contains(&selected.target))
+            })
     }
 
     fn retained_pty_update_allowed_by_app_state(&self) -> bool {

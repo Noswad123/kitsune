@@ -30,6 +30,129 @@ fn semantic_frame(client: &ClientConnection) -> &FrameData {
 }
 
 #[test]
+fn pure_local_pty_dirty_keeps_clean_retained_success_path() {
+    let (mut server, rx, _) = retained_test_server(b"LOCAL");
+    server.render_and_stream();
+    rx.try_recv().unwrap();
+    server.app.render_dirty.store(true, Ordering::Release);
+    assert!(!server.consume_attachment_changes());
+    assert!(server.app.render_dirty.swap(false, Ordering::AcqRel));
+    assert!(server.render_retained_pty_update_and_stream());
+}
+
+#[test]
+fn cached_frames_are_ignored_but_background_managed_app_is_an_audience() {
+    let (mut server, _rx, _) = retained_test_server(b"LOCAL");
+    server.app.render_dirty.store(false, Ordering::Release);
+    let target = server.app.attachments.test_insert_attachment();
+    assert!(server.consume_attachment_changes());
+    for _ in 0..20 {
+        server.app.attachments.test_publish_frame(&target);
+        assert!(!server.consume_attachment_changes());
+    }
+    let mut background = test_app_client(Some(true), 2);
+    background.presentation = managed(&target.attachment_id);
+    if let SelectedContent::Managed(selected) = &mut background.presentation.content {
+        selected.target = target.clone();
+    }
+    server.clients.insert(2, background);
+    assert!(!server.app.state.managed_active());
+    server.app.attachments.test_publish_frame(&target);
+    assert!(server.consume_attachment_changes());
+    server.clients.get_mut(&2).unwrap().embedded_app = true;
+    server.app.attachments.test_publish_frame(&target);
+    assert!(!server.consume_attachment_changes());
+    assert!(!server.app.render_dirty.load(Ordering::Acquire));
+}
+
+#[cfg(unix)]
+#[test]
+fn local_selected_ready_heading_classifies_full_even_with_coalesced_clean_pty() {
+    use crate::ui::sidebar::machines::ConnectionStatus;
+    let fixture = crate::app::managed_view::TestAttachmentFixture::new();
+    let (mut server, rx, _) = retained_test_server(b"LOCAL");
+    server
+        .app
+        .attachments
+        .set_ssh_program(fixture.0.join("fake-ssh"));
+    server
+        .app
+        .attachments
+        .connect(api::schema::AttachmentConnectParams {
+            target: "private-fixture".into(),
+            session: "default".into(),
+            binary: "kitsune".into(),
+            cols: 80,
+            rows: 24,
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        server.app.attachments.poll();
+        // The old shared dirty signal could be eaten by a clean retained PTY
+        // success. The production classifier must win before that decision.
+        server.app.render_dirty.store(true, Ordering::Release);
+        if server.consume_attachment_changes() {
+            server.app.render_dirty.swap(false, Ordering::AcqRel);
+            server.render_and_stream();
+        }
+        while rx.try_recv().is_ok() {}
+        if server
+            .app
+            .state
+            .machine_inventories
+            .first()
+            .is_some_and(|inventory| inventory.status == ConnectionStatus::Ready)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "ready metadata was not projected"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!server.app.state.managed_active());
+    assert!(server.app.state.managed_view.catalog[0].info.cache_valid);
+}
+
+#[test]
+fn attachment_metadata_backpressure_retries_full_on_writer_drained() {
+    let (mut server, rx, _) = retained_test_server(b"LOCAL");
+    let target = server.app.attachments.test_insert_attachment();
+    let writer = server.clients[&1].writer.as_ref().unwrap().clone();
+    writer.render.try_send(vec![0]).unwrap();
+    assert!(server.consume_attachment_changes());
+    server.render_and_stream();
+    assert_eq!(server.clients[&1].deferred_render(), DeferredRender::Full);
+    assert!(server
+        .app
+        .state
+        .managed_view
+        .presentation
+        .displayed
+        .is_none());
+    rx.try_recv().unwrap();
+    // Consumption is not an enqueue ACK. Retry still comes from the existing
+    // writer-drained path even without another attachment publication.
+    assert!(!server.consume_attachment_changes());
+    assert_eq!(
+        server.handle_server_event_with_render_impact(ServerEvent::ClientWriterDrained {
+            client_id: 1
+        }),
+        RenderImpact::Full
+    );
+    server.render_and_stream();
+    rx.try_recv()
+        .expect("latest metadata frame eventually enqueued");
+    assert_eq!(server.clients[&1].deferred_render(), DeferredRender::None);
+    assert_eq!(
+        server.app.state.managed_view.catalog[0].info.attachment_id,
+        target.attachment_id
+    );
+}
+
+#[test]
 fn managed_foreground_native_background_and_embedded_render_without_profile_leaks() {
     let (mut server, first_rx, pane) = retained_test_server(b"LOCAL ONLY");
     for tab in &mut server.app.state.workspaces[0].tabs {

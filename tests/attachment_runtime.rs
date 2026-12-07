@@ -4,13 +4,17 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
+
+#[path = "support/attachment_display.rs"]
+mod attachment_display;
+use attachment_display::{main_region, sidebar, Display};
 
 const CAPTURE_LIMIT: u64 = 8 * 1024 * 1024;
 const CHECKED_PASTE: &str = "fence-paste ctrl+/";
@@ -53,6 +57,7 @@ struct Fixture {
     owned: bool,
     servers: Vec<(char, OwnedChild)>,
     deadline: Instant,
+    display: Option<Display>,
 }
 
 fn quote(value: &str) -> String {
@@ -61,6 +66,10 @@ fn quote(value: &str) -> String {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_budget(Duration::from_secs(22))
+    }
+
+    fn with_budget(budget: Duration) -> Self {
         assert!(
             std::env::var_os("TMPDIR").is_some(),
             "runner must supply a short disk-backed TMPDIR"
@@ -71,15 +80,18 @@ impl Fixture {
             root: std::env::temp_dir().join(format!("e{}", &id[..8])),
             owned: false,
             servers: Vec::new(),
-            deadline: Instant::now() + Duration::from_secs(22),
+            deadline: Instant::now() + budget,
+            display: None,
         };
         fs::create_dir(&fixture.root).unwrap();
         fixture.owned = true;
         fs::set_permissions(&fixture.root, fs::Permissions::from_mode(0o700)).unwrap();
-        for dir in ["b", "p", "c", "h/l", "h/r", "s/l", "s/r", "d/l", "d/r", "t"] {
+        for dir in [
+            "b", "p", "c", "h/l", "h/r", "h/s", "s/l", "s/r", "s/s", "d/l", "d/r", "d/s", "t",
+        ] {
             fs::create_dir_all(fixture.root.join(dir)).unwrap();
         }
-        for role in ['l', 'r'] {
+        for role in ['l', 'r', 's'] {
             for socket in ["kitsune.sock", "kitsune-client.sock"] {
                 let path = fixture.session_dir(role).join(socket);
                 assert!(
@@ -87,7 +99,11 @@ impl Fixture {
                     "supply a shorter disk-backed TMPDIR for Unix sockets: {path:?}"
                 );
             }
-            let prefix = if role == 'r' { "ctrl+a" } else { "ctrl+b" };
+            let prefix = match role {
+                'r' => "ctrl+a",
+                's' => "ctrl+x",
+                _ => "ctrl+b",
+            };
             let config = format!(
                 "onboarding = false\n[terminal]\ndefault_shell = {}\nshell_mode = 'non_login'\n[keys]\nprefix = '{prefix}'\nnext_workspace = 'prefix+t'\n",
                 serde_json::to_string(fixture.root.join("hold").to_str().unwrap()).unwrap()
@@ -105,15 +121,11 @@ impl Fixture {
         // Preserve the production quoted remote command verbatim. Both shells
         // exec, so the manager's owned SSH child becomes the actual bridge.
         fixture.executable("b/ssh", &format!(
-            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n[ \"$#\" -eq 3 ] || exit 91\nshift\ncase \"$1\" in fixture-remote|alias-self) ;; *) exit 92 ;; esac\ncase \"$2\" in *\"'client-bridge'\"*) kind=bridge ;; *\"'focus-workspace'\"*) kind=focus ;; *\"'describe'\"*) kind=describe ;; *) exit 93 ;; esac\nprintf '%s %s\\n' \"$kind\" \"$1\" >> {calls}\nprintf '%s' \"$$\" > {markers}/ssh-$$\nexec /usr/bin/env -i HOME={home} XDG_CONFIG_HOME={config} XDG_STATE_HOME={state} XDG_DATA_HOME={data} XDG_CACHE_HOME={cache} XDG_RUNTIME_DIR={runtime} TMPDIR={tmp} PATH={bin} SHELL=/bin/sh TERM=xterm-256color LANG=C LC_ALL=C /bin/sh -c \"$2\"\n",
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n[ \"$#\" -eq 3 ] || exit 91\nshift\ncase \"$1\" in fixture-remote) role=r ;; fixture-second) role=s ;; *) exit 92 ;; esac\ncase \"$2\" in *\"'client-bridge'\"*) kind=bridge ;; *\"'focus-workspace'\"*) kind=focus ;; *\"'describe'\"*) kind=describe ;; *) exit 93 ;; esac\nprintf '%s %s\\n' \"$kind\" \"$1\" >> {calls}\nprintf '%s' \"$$\" > {markers}/ssh-$$\nif [ \"$kind\" = describe ] && [ -p {root}/ui-gate-\"$role\" ]; then\n  printf 'gate-wait %s pid=%s\\n' \"$1\" \"$$\" >> {root}/ssh-events\n  IFS= read -r token < {root}/ui-gate-\"$role\" || exit 94\n  [ \"$token\" = go ] || exit 95\n  printf 'gate-go %s pid=%s\\n' \"$1\" \"$$\" >> {root}/ssh-events\nfi\nprintf 'exec %s %s pid=%s role=%s\\n' \"$kind\" \"$1\" \"$$\" \"$role\" >> {root}/ssh-events\nexec /usr/bin/env -i HOME={root}/h/\"$role\" XDG_CONFIG_HOME={config} XDG_STATE_HOME={root}/s/\"$role\" XDG_DATA_HOME={root}/d/\"$role\" XDG_CACHE_HOME={root}/h/\"$role\"/cache XDG_RUNTIME_DIR={root}/h/\"$role\" TMPDIR={tmp} PATH={bin} SHELL=/bin/sh TERM=xterm-256color LANG=C LC_ALL=C /bin/sh -c \"$2\"\n",
             calls = quote(fixture.root.join("calls").to_str().unwrap()),
             markers = quote(fixture.root.join("p").to_str().unwrap()),
-            home = quote(fixture.root.join("h/r").to_str().unwrap()),
+            root = quote(fixture.root.to_str().unwrap()),
             config = quote(fixture.root.join("c").to_str().unwrap()),
-            state = quote(fixture.root.join("s/r").to_str().unwrap()),
-            data = quote(fixture.root.join("d/r").to_str().unwrap()),
-            cache = quote(fixture.root.join("h/r/cache").to_str().unwrap()),
-            runtime = quote(fixture.root.join("h/r").to_str().unwrap()),
             tmp = quote(fixture.root.join("t").to_str().unwrap()),
             bin = quote(fixture.root.join("b").to_str().unwrap()),
         ));
@@ -221,7 +233,7 @@ impl Fixture {
     fn cli(&self, role: char, args: &[&str]) -> Output {
         assert!(
             Instant::now() < self.deadline,
-            "workflow exceeded its 22-second budget"
+            "workflow exceeded its finite budget"
         );
         for (role, _) in &self.servers {
             for suffix in ["out", "err"] {
@@ -255,6 +267,94 @@ impl Fixture {
 
     fn describe(&self, role: char) -> Value {
         self.ok(role, &["api", "describe"])["result"]["runtime"].clone()
+    }
+
+    fn diagnose_display_failure(&self) {
+        const LIMIT: usize = 16 * 1024;
+        let print_bytes = |label: &str, bytes: &[u8]| {
+            eprintln!(
+                "{label} ({} bytes, showing at most {LIMIT}):\n{}",
+                bytes.len(),
+                String::from_utf8_lossy(&bytes[..bytes.len().min(LIMIT)])
+            );
+        };
+        let print_file = |relative: &str| {
+            let result = File::open(self.root.join(relative)).and_then(|file| {
+                let mut bytes = Vec::new();
+                file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+                Ok(bytes)
+            });
+            match result {
+                Ok(bytes) => print_bytes(relative, &bytes),
+                Err(error) => eprintln!("{relative}: {error}"),
+            }
+        };
+        eprintln!(
+            "normal PTY failure diagnostics before fixture cleanup: {}",
+            self.root.display()
+        );
+        // API requests may themselves wake the headless projection. Preserve the
+        // passive evidence first; the original wait panic includes its viewport.
+        eprintln!("passive evidence BEFORE diagnostic API requests");
+        for file in ["calls", "ssh-events", "l.err", "r.err", "s.err"] {
+            print_file(file);
+        }
+        // A separate, finite failure-only allowance, never the expired workflow
+        // budget. Do not unwrap, retry SSH, refresh, or mutate attachment state.
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let capture = |role, args: &[&str]| {
+            if Instant::now() >= deadline {
+                eprintln!("diagnostic budget exhausted: {role} {args:?}");
+                return None;
+            }
+            match self.capture(
+                role,
+                args,
+                deadline.min(Instant::now() + Duration::from_millis(500)),
+            ) {
+                Ok(output) => {
+                    eprintln!("diagnostic {role} {args:?}: {}", output.status);
+                    print_bytes("stdout", &output.stdout);
+                    print_bytes("stderr", &output.stderr);
+                    Some(output)
+                }
+                Err(error) => {
+                    eprintln!("diagnostic {role} {args:?}: {error}");
+                    print_file("o");
+                    print_file("e");
+                    None
+                }
+            }
+        };
+        if let Some(listed) = capture('l', &["attachment", "list"]) {
+            if let Ok(value) = serde_json::from_slice::<Value>(&listed.stdout) {
+                if let Some(attachments) = value["result"]["attachments"].as_array() {
+                    for attachment in attachments.iter().take(2) {
+                        if let (Some(id), Some(generation)) = (
+                            attachment["attachment_id"].as_str(),
+                            attachment["generation"].as_u64(),
+                        ) {
+                            let generation = generation.to_string();
+                            for operation in ["inspect", "inventory"] {
+                                let _ = capture(
+                                    'l',
+                                    &["attachment", operation, id, "--generation", &generation],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for role in ['l', 'r', 's'] {
+            let _ = capture(role, &["api", "describe"]);
+        }
+        eprintln!(
+            "passive evidence AFTER diagnostic API requests (requests may have woken the server)"
+        );
+        for file in ["calls", "ssh-events", "l.err"] {
+            print_file(file);
+        }
     }
 
     fn attachment(&self, operation: &str, id: &str, generation: &str, extra: &[&str]) -> Value {
@@ -330,7 +430,7 @@ impl Fixture {
             let Some((kind, raw)) = name.split_once('-') else {
                 continue;
             };
-            if !matches!(kind, "shell" | "ssh") {
+            if !matches!(kind, "shell" | "ssh" | "client") {
                 continue;
             }
             let pid: i32 = raw.parse().map_err(io::Error::other)?;
@@ -353,6 +453,13 @@ impl Fixture {
             return Ok(());
         }
         let mut errors = Vec::new();
+        // The physical client and decoder must be stopped before its manager.
+        if let Some(display) = &mut self.display {
+            match display.cleanup() {
+                Ok(()) => self.display = None,
+                Err(error) => errors.push(error),
+            }
+        }
         // Local first: manager Drop must cancel/join SSH before remote shutdown.
         for index in 0..self.servers.len() {
             let role = self.servers[index].0;
@@ -389,7 +496,7 @@ impl Fixture {
                 Ok(live) if live.is_empty() => break,
                 Ok(live) if Instant::now() >= deadline => {
                     errors.push(format!(
-                        "owned shell/helper PIDs not confirmed stopped: {live:?}"
+                        "owned shell/helper/client PIDs not confirmed stopped: {live:?}"
                     ));
                     break;
                 }
@@ -454,6 +561,22 @@ fn frame_bytes(frame: &Value) -> Vec<u8> {
     assert!(!bytes.is_empty());
     assert!(bytes.contains(&0x1b), "actual renderer must produce ANSI");
     bytes
+}
+
+fn assert_literal_capture(reader: impl Read, expected: &[u8]) {
+    let mut actual = Vec::new();
+    reader.take(1025).read_to_end(&mut actual).unwrap();
+    assert!(actual.len() <= 1024, "bounded raw byte capture");
+    assert_eq!(
+        actual, expected,
+        "exact complete raw capture, including quiet tail"
+    );
+}
+
+#[test]
+#[should_panic(expected = "exact complete raw capture, including quiet tail")]
+fn literal_capture_rejects_expected_prefix_followed_by_newline() {
+    assert_literal_capture(&b"expected\n"[..], b"expected");
 }
 
 #[test]
@@ -775,5 +898,403 @@ fn managed_attachment_runs_actual_bridge_and_preserves_remote_native_input_and_w
         "self-owner rejection must precede SSH"
     );
     assert_eq!(fixture.describe('l')["workspaces"], json!([]));
+    fixture.cleanup().unwrap();
+}
+
+#[test]
+fn normal_pty_client_selects_two_real_runtimes_and_preserves_outer_input_ownership() {
+    let mut fixture = Fixture::with_budget(Duration::from_secs(60));
+    // Unwind the scenario's Display borrows before gathering live diagnostics;
+    // Fixture remains owned and all children stay alive until diagnostics finish.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let binary = fs::canonicalize(env!("CARGO_BIN_EXE_kitsune")).unwrap();
+        let binary = binary.to_str().unwrap();
+        let paste = "paste-\x1f-safe";
+        let expected = format!("\x1f\x1b[200~{paste}\x1b[201~!").into_bytes();
+        // Gate only the first controlled SSH Describe until its pending pixels are
+        // observed. A shell builtin blocks on the FIFO, with no timer child or race
+        // against an arbitrarily short progress animation.
+        for role in ['r', 's'] {
+            let gate = std::ffi::CString::new(
+                fixture
+                    .root
+                    .join(format!("ui-gate-{role}"))
+                    .as_os_str()
+                    .as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(unsafe { libc::mkfifo(gate.as_ptr(), 0o600) }, 0);
+        }
+        for role in ['l', 'r', 's'] {
+            let shell = format!("hold-{role}");
+            fixture.executable(&shell, &format!(
+            "#!/bin/sh\nmarkers={}\ntrap 'printf stopped > \"$markers/exit-$$\"' 0\ntrap 'exit 0' HUP INT TERM\nprintf '%s' \"$$\" > \"$markers/shell-$$\"\nprintf 'MAIN-{role}\\n'\nwhile IFS= read -r line; do\n  if [ \"$line\" = fixture-raw ]; then\n    /bin/stty raw -echo || exit 94\n    printf '\\033[?2004hRAW-READY\\r\\n'\n    /bin/dd bs=1 count={} of=\"$markers/literal-$$\" <&0 2>/dev/null &\n    capture=$!\n    printf '%s' \"$capture\" > \"$markers/ssh-$capture\"\n    wait \"$capture\" || exit 96\n    /bin/stty min 0 time 3 || exit 97\n    /bin/dd bs=1 count=1 <&0 >> \"$markers/literal-$$\" 2>/dev/null &\n    tail=$!\n    printf '%s' \"$tail\" > \"$markers/ssh-$tail\"\n    wait \"$tail\" || exit 98\n    /bin/stty sane || exit 95\n    printf '\\033[?2004lRAW-DONE\\r\\n'\n    continue\n  fi\n  printf 'MAIN-{role} seen:%s\\n' \"$line\"\ndone\n",
+            quote(fixture.root.join("p").to_str().unwrap()), expected.len(),
+        ));
+            let config_path = fixture.root.join(format!("{role}.toml"));
+            let config = fs::read_to_string(&config_path).unwrap().replace(
+                fixture.root.join("hold").to_str().unwrap(),
+                fixture.root.join(shell).to_str().unwrap(),
+            );
+            fs::write(config_path, format!("{config}\n[ui]\nsidebar_width = 36\n")).unwrap();
+            // Keep insertion order local-manager first for teardown.
+            fixture.start(role);
+        }
+        for role in ['l', 'r', 's'] {
+            fixture.poll("three private real servers", || {
+                fixture.cli(role, &["api", "describe"]).status.success()
+            });
+        }
+        let mut workspaces = Vec::new();
+        for role in ['l', 'r', 's'] {
+            let mut ids = Vec::new();
+            let mut panes = Vec::new();
+            for number in [1, 2] {
+                let created = fixture.ok(
+                    role,
+                    &[
+                        "workspace",
+                        "create",
+                        "--cwd",
+                        fixture.root.to_str().unwrap(),
+                        "--label",
+                        &format!("{role}-space-{number}"),
+                        "--focus",
+                    ],
+                );
+                ids.push(
+                    created["result"]["workspace"]["workspace_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                );
+                panes.push(
+                    created["result"]["root_pane"]["pane_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                );
+                let pane = panes.last().unwrap();
+                let marker = format!("PIXEL-{role}-{number}");
+                assert!(fixture
+                    .cli(role, &["pane", "send-text", pane, &marker])
+                    .status
+                    .success());
+                assert!(fixture
+                    .cli(role, &["pane", "send-keys", pane, "enter"])
+                    .status
+                    .success());
+            }
+            let described = fixture.describe(role);
+            assert_eq!(described["session"], role.to_string());
+            assert_eq!(described["focused_workspace_id"], ids[1]);
+            let actual: Vec<_> = described["workspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|workspace| workspace["workspace_id"].as_str().unwrap())
+                .collect();
+            assert_eq!(actual, [ids[0].as_str(), ids[1].as_str()]);
+            workspaces.push((described, ids, panes));
+        }
+        // These are actual Describe IDs, not equal labels masquerading as an
+        // identity collision. The runtime incarnation is part of the owning key.
+        for remote in [1, 2] {
+            assert_ne!(
+                workspaces[0].0["incarnation"],
+                workspaces[remote].0["incarnation"]
+            );
+            assert_eq!(
+                workspaces[0].1, workspaces[remote].1,
+                "fixture must really collide workspace IDs"
+            );
+        }
+        assert_ne!(
+            workspaces[1].0["incarnation"],
+            workspaces[2].0["incarnation"]
+        );
+        let command = fixture.command('l', &["client"]);
+        let mut pty_command = portable_pty::CommandBuilder::new(command.get_program());
+        pty_command.env_clear();
+        pty_command.args(command.get_args());
+        pty_command.cwd(&fixture.root);
+        for (key, value) in command.get_envs() {
+            if let Some(value) = value {
+                pty_command.env(key, value);
+            }
+        }
+        pty_command.env("KITSUNE_DISABLE_SOUND", "1");
+        fixture.display = Some(Display::spawn(pty_command));
+        let client_pid = fixture
+            .display
+            .as_ref()
+            .unwrap()
+            .process_id()
+            .expect("actual outer client PID");
+        fs::write(
+            fixture.root.join(format!("p/client-{client_pid}")),
+            client_pid.to_string(),
+        )
+        .unwrap();
+        let deadline = fixture.deadline;
+        fixture
+            .display
+            .as_ref()
+            .unwrap()
+            .wait(deadline, "normal Local client", |rows| {
+                rows.iter().any(|row| sidebar(row).contains("Local"))
+                    && rows.iter().any(|row| main_region(row).contains("MAIN-l"))
+            });
+
+        // Both connections are submitted through the normal client's actual form.
+        // Backspaces clear defaults; paste is physical bracketed-paste input.
+        for (host, session) in [("fixture-remote", "r"), ("fixture-second", "s")] {
+            let gate = fixture.root.join(format!("ui-gate-{session}"));
+            let display = fixture.display.as_mut().unwrap();
+            display.send(b"\x02C");
+            display.wait(deadline, "Connect dialog", |rows| {
+                rows.iter().any(|row| row.contains("connect machine"))
+            });
+            display.paste(host);
+            display.send(b"\t\x7f\x7f\x7f\x7f\x7f\x7f\x7f");
+            display.paste(session);
+            display.send(b"\t\x7f\x7f\x7f\x7f\x7f\x7f\x7f");
+            display.paste(binary);
+            display.send(b"\r");
+            display.wait(deadline, "folded connection progress", |rows| {
+                rows.iter().any(|row| {
+                    let row = sidebar(row);
+                    row.contains(host) && row.contains("connecting") && row.contains('\u{25b8}')
+                })
+            });
+            loop {
+                match OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&gate)
+                {
+                    Ok(mut writer) => {
+                        writer.write_all(b"go\n").unwrap();
+                        break;
+                    }
+                    Err(error)
+                        if error.raw_os_error() == Some(libc::ENXIO)
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("Describe must own the pending FIFO reader: {error}"),
+                }
+            }
+            fs::remove_file(gate).unwrap();
+            display.wait(deadline, "ready folded host section", |rows| {
+                rows.iter().any(|row| {
+                    let row = sidebar(row);
+                    row.contains(&format!("{host} / {session}"))
+                        && row.contains('\u{25b8}')
+                        && !row.contains("connecting")
+                })
+            });
+        }
+        let groups_visible = |rows: &[String]| {
+            ["Local", "fixture-remote / r", "fixture-second / s"]
+                .iter()
+                .all(|label| rows.iter().any(|row| sidebar(row).contains(label)))
+        };
+        let remote_pixels = |rows: &[String], role: char, number: usize| {
+            groups_visible(rows)
+                && rows
+                    .iter()
+                    .any(|row| main_region(row).contains(&format!("seen:PIXEL-{role}-{number}")))
+                && rows.iter().any(|row| {
+                    let heading = sidebar(row);
+                    heading.contains(if role == 'r' {
+                        "fixture-remote / r"
+                    } else {
+                        "fixture-second / s"
+                    }) && heading.contains('*')
+                })
+                && !rows.iter().any(|row| {
+                    let main = main_region(row);
+                    main.contains("Local")
+                        || main.contains("fixture-remote")
+                        || main.contains("fixture-second")
+                })
+        };
+        // Screen-derived headings expand the inventories; screen-derived rows select
+        // workspace 1 even though workspace 2 is focused on each server initially.
+        for (index, host, role, prefix) in [
+            (1, "fixture-remote / r", 'r', 0x01),
+            (2, "fixture-second / s", 's', 0x18),
+        ] {
+            let other = if role == 'r' { 's' } else { 'r' };
+            let before_other = fixture.describe(other)["focused_workspace_id"].clone();
+            let display = fixture.display.as_mut().unwrap();
+            let rows = display.wait(deadline, "all outer groups remain", groups_visible);
+            display.click_row(&rows, host);
+            let label = format!("{role}-space-1");
+            let rows = display.wait(deadline, "expanded real workspace row", |rows| {
+                groups_visible(rows) && rows.iter().any(|row| sidebar(row).contains(&label))
+            });
+            display.click_row(&rows, &label);
+            display.wait(
+                deadline,
+                "selected runtime main pixels, no nested sidebar",
+                |rows| remote_pixels(rows, role, 1),
+            );
+            fixture.poll("Describe corroborates clicked owning workspace", || {
+                fixture.describe(role)["focused_workspace_id"] == workspaces[index].1[0]
+            });
+            assert_eq!(
+                fixture.describe('l')["focused_workspace_id"],
+                workspaces[0].1[1]
+            );
+            assert_eq!(
+                fixture.describe(other)["focused_workspace_id"],
+                before_other
+            );
+            fixture.display.as_mut().unwrap().send(&[prefix, b't']);
+            fixture.poll("only selected runtime's own prefix changes focus", || {
+                fixture.describe(role)["focused_workspace_id"] == workspaces[index].1[1]
+            });
+            assert_eq!(
+                fixture.describe(other)["focused_workspace_id"],
+                before_other
+            );
+            assert_eq!(
+                fixture.describe('l')["focused_workspace_id"],
+                workspaces[0].1[1]
+            );
+            fixture.display.as_ref().unwrap().wait(
+                deadline,
+                "outer groups survive remote prefix",
+                |rows| remote_pixels(rows, role, 2),
+            );
+        }
+
+        // One raw capture proves both Esc cancellation (no literal) and the exact
+        // legacy double-chord byte, through outer stdin -> manager -> real bridge.
+        // Balance setup Enter while the remote shell is still legacy, then start the
+        // raw command as paste so it cannot create a held physical Enter obligation.
+        let display = fixture.display.as_mut().unwrap();
+        display.send(b"\x1b[13;1:3u");
+        display.paste("fixture-raw\n");
+        display.wait(deadline, "remote raw capture ready", |rows| {
+            rows.iter()
+                .any(|row| main_region(row).contains("RAW-READY"))
+        });
+        display.send(b"\x1f");
+        display.wait(deadline, "visible legacy ctrl+_ outer controls", |rows| {
+            rows.iter()
+                .any(|row| main_region(row).contains("OUTER CONTROLS"))
+        });
+        display.send(b"\x1b");
+        display.wait(deadline, "Escape returns without literal", |rows| {
+            !rows
+                .iter()
+                .any(|row| main_region(row).contains("OUTER CONTROLS"))
+        });
+        display.send(b"\x1f");
+        display.wait(deadline, "outer controls reentered", |rows| {
+            rows.iter()
+                .any(|row| main_region(row).contains("OUTER CONTROLS"))
+        });
+        display.send(b"\x1f");
+        display.wait(deadline, "second legacy chord returns to remote", |rows| {
+            !rows
+                .iter()
+                .any(|row| main_region(row).contains("OUTER CONTROLS"))
+        });
+        display.paste(paste);
+        display.send(b"!");
+        // The initial read stays blocking through every chord/paste interaction.
+        // Only after the final sentinel does the shell sample one optional trailing
+        // byte for 300ms; RAW-DONE follows both reads, not merely the expected prefix.
+        fixture
+            .display
+            .as_ref()
+            .unwrap()
+            .wait(deadline, "raw capture completes", |rows| {
+                rows.iter().any(|row| main_region(row).contains("RAW-DONE"))
+            });
+        let captures: Vec<_> = fs::read_dir(fixture.root.join("p"))
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("literal-"))
+            .collect();
+        assert_eq!(captures.len(), 1, "only selected remote enters raw capture");
+        assert_literal_capture(File::open(captures[0].path()).unwrap(), &expected);
+
+        // Return Local by clicking its visible workspace, not by closing transport.
+        let display = fixture.display.as_mut().unwrap();
+        let rows = display.wait(deadline, "Local workspace remains visible", |rows| {
+            rows.iter().any(|row| sidebar(row).contains("l-space-2"))
+        });
+        display.click_row(&rows, "l-space-2");
+        display.wait(deadline, "A to B to Local retains outer groups", |rows| {
+            groups_visible(rows)
+                && rows
+                    .iter()
+                    .any(|row| main_region(row).contains("seen:PIXEL-l-2"))
+        });
+        let listed = fixture.ok('l', &["attachment", "list"]);
+        let attachments = listed["result"]["attachments"].as_array().unwrap();
+        assert_eq!(attachments.len(), 2);
+        assert!(
+            attachments
+                .iter()
+                .all(|attachment| attachment["phase"] == "ready"),
+            "Local return must not disconnect: {listed}"
+        );
+        for (index, role) in [(1, 'r'), (2, 's')] {
+            assert_eq!(
+                fixture.describe(role)["incarnation"],
+                workspaces[index].0["incarnation"]
+            );
+            let pane = &workspaces[index].2[1];
+            let marker = format!("alive-after-local-{role}");
+            assert!(fixture
+                .cli(role, &["pane", "send-text", pane, &marker])
+                .status
+                .success());
+            assert!(fixture
+                .cli(role, &["pane", "send-keys", pane, "enter"])
+                .status
+                .success());
+            fixture.poll("both remote workloads survive Local return", || {
+                let output = fixture.cli(role, &["pane", "read", pane, "--format", "text"]);
+                output.status.success()
+                    && String::from_utf8(output.stdout)
+                        .unwrap()
+                        .contains(&format!("seen:{marker}"))
+            });
+        }
+        let calls = fs::read_to_string(fixture.root.join("calls")).unwrap();
+        for host in ["fixture-remote", "fixture-second"] {
+            let bridge = format!("bridge {host}");
+            assert_eq!(
+                calls.lines().filter(|line| *line == bridge).count(),
+                1,
+                "no bridge retry/fallback"
+            );
+        }
+        assert!(calls.lines().all(|line| {
+            let Some((kind, host)) = line.split_once(' ') else {
+                return false;
+            };
+            matches!(kind, "describe" | "focus" | "bridge")
+                && matches!(host, "fixture-remote" | "fixture-second")
+        }));
+    }));
+    if let Err(payload) = outcome {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fixture.diagnose_display_failure()
+        }))
+        .is_err()
+        {
+            eprintln!("failure diagnostics panicked; preserving the original scenario failure");
+        }
+        std::panic::resume_unwind(payload);
+    }
     fixture.cleanup().unwrap();
 }

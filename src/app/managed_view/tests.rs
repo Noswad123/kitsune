@@ -321,13 +321,13 @@ fn isolated_vt_preserves_cells_and_denies_host_effects_without_pane_identity() {
 }
 
 #[cfg(unix)]
-mod live {
+pub(super) mod live {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    struct Fixture(std::path::PathBuf);
+    pub(crate) struct Fixture(pub(crate) std::path::PathBuf);
     impl Fixture {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let root = std::path::PathBuf::from(
                 std::env::var_os("TMPDIR")
                     .expect("validation must supply verified disk-backed TMPDIR"),
@@ -340,6 +340,49 @@ mod live {
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
             fixture
         }
+    }
+
+    #[test]
+    fn monolith_consumes_before_prepare_and_preserves_later_publications() {
+        let fixture = Fixture::new();
+        let mut app = app_from_state(AppState::test_with_adversarial_identity_state());
+        app.attachments.set_ssh_program(fixture.0.join("fake-ssh"));
+        let info = app
+            .attachments
+            .connect(AttachmentConnectParams {
+                target: "private-fixture".into(),
+                session: "default".into(),
+                binary: "kitsune".into(),
+                cols: 80,
+                rows: 24,
+            })
+            .unwrap();
+        let target = target(&info);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.attachments.poll();
+            if app.consume_attachment_changes() {
+                app.prepare_managed_view(false);
+            }
+            if app
+                .state
+                .machine_inventories
+                .first()
+                .is_some_and(|inventory| inventory.status == ConnectionStatus::Ready)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.state.managed_active());
+        assert!(!app.render_dirty.load(std::sync::atomic::Ordering::Acquire));
+        // A publication after consumption must survive preparation of an older turn.
+        app.consume_attachment_changes();
+        app.attachments.close(&target).unwrap();
+        app.prepare_managed_view(false);
+        assert!(app.consume_attachment_changes());
+        app.state.assert_invariants_for_test();
     }
     impl Drop for Fixture {
         fn drop(&mut self) {

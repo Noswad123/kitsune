@@ -129,7 +129,6 @@ pub(crate) fn app_from_state(state: AppState) -> App {
     let render_dirty = Arc::new(AtomicBool::new(false));
     let attachments = crate::remote::attachments::Manager::new(
         state.runtime_incarnation.clone(),
-        render_dirty.clone(),
         render_notify.clone(),
     );
     App {

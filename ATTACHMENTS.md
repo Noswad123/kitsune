@@ -179,6 +179,15 @@ identity. Remote workspace selection requests shared remote focus; it is not a
 private remote workspace view. The connect dialog collects host, remote session,
 and binary and uses asynchronous manager connect.
 
+Runtime metadata/lifecycle changes publish independently of local PTY dirtiness
+and cached-frame availability. They schedule a full presentation refresh even
+while Local is selected, so a retained local-terminal update cannot consume a
+connection-status change without refreshing the machine groups. Frame-only
+updates request presentation work only for clients selecting that attachment,
+including background non-embedded App clients; unselected streams remain cached.
+Change markers are consumed before projection, while successful frame enqueue
+still establishes the displayed input/hit fence.
+
 While Managed content is selected, `[keys] outer_control = "ctrl+/"` enters outer
 control. The default accepts legacy `0x1f` ambiguity only on the Managed path;
 Native input is not intercepted or renormalized. A second chord sends its literal
