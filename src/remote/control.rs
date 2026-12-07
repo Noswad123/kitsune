@@ -35,14 +35,38 @@ const REMOTE_ENV_KEYS: &[&str] = &[
     "KITSUNE_RENDER_ENCODING",
 ];
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Endpoint {
     target: String,
     session: String,
     binary: String,
+    #[cfg(test)]
+    ssh_program: Option<std::path::PathBuf>,
 }
 
 impl Endpoint {
+    #[cfg(test)]
+    pub(crate) fn with_ssh_program(mut self, program: std::path::PathBuf) -> Self {
+        self.ssh_program = Some(program);
+        self
+    }
+
+    pub(super) fn stream_command(&self, args: &[String]) -> Command {
+        let mut argv = remote_prefix(self);
+        argv.extend_from_slice(args);
+        let mut command = ssh_base(self);
+        for option in [
+            "EscapeChar=none",
+            "ServerAliveInterval=5",
+            "ServerAliveCountMax=3",
+        ] {
+            command.args(["-o", option]);
+        }
+        command.args(["--", &self.target, &quoted_command(&argv)]);
+        strip_local_environment(&mut command);
+        command
+    }
+
     pub(crate) fn new(
         target: String,
         session: String,
@@ -75,6 +99,8 @@ impl Endpoint {
             target,
             session,
             binary,
+            #[cfg(test)]
+            ssh_program: None,
         })
     }
 }
@@ -161,7 +187,7 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn remote_command(endpoint: &Endpoint, operation: &ControlOperation) -> String {
+fn remote_prefix(endpoint: &Endpoint) -> Vec<String> {
     let mut argv = vec!["exec".to_owned(), "env".to_owned()];
     for key in REMOTE_ENV_KEYS {
         argv.extend(["-u".to_owned(), (*key).to_owned()]);
@@ -170,8 +196,13 @@ fn remote_command(endpoint: &Endpoint, operation: &ControlOperation) -> String {
         "--".to_owned(),
         endpoint.binary.clone(),
         format!("--session={}", endpoint.session),
-        "api".to_owned(),
     ]);
+    argv
+}
+
+fn remote_command(endpoint: &Endpoint, operation: &ControlOperation) -> String {
+    let mut argv = remote_prefix(endpoint);
+    argv.push("api".to_owned());
     match operation {
         ControlOperation::Describe => argv.push("describe".to_owned()),
         ControlOperation::FocusWorkspace {
@@ -184,14 +215,25 @@ fn remote_command(endpoint: &Endpoint, operation: &ControlOperation) -> String {
             workspace_id.clone(),
         ]),
     }
+    quoted_command(&argv)
+}
+
+fn quoted_command(argv: &[String]) -> String {
     argv.iter()
         .map(|arg| quote(arg))
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn ssh_command(endpoint: &Endpoint, operation: &ControlOperation) -> Command {
-    let mut command = Command::new("ssh");
+fn ssh_base(_endpoint: &Endpoint) -> Command {
+    let program = std::ffi::OsStr::new("ssh");
+    #[cfg(test)]
+    let program = _endpoint
+        .ssh_program
+        .as_deref()
+        .map(std::path::Path::as_os_str)
+        .unwrap_or(program);
+    let mut command = Command::new(program);
     command.arg("-T");
     for option in [
         "BatchMode=yes",
@@ -209,8 +251,23 @@ fn ssh_command(endpoint: &Endpoint, operation: &ControlOperation) -> Command {
     ] {
         command.args(["-o", option]);
     }
+    command
+}
+
+fn ssh_command(endpoint: &Endpoint, operation: &ControlOperation) -> Command {
+    let mut command = ssh_base(endpoint);
     command.args(["--", &endpoint.target, &remote_command(endpoint, operation)]);
     command
+}
+
+fn strip_local_environment(command: &mut Command) {
+    let mut keys: Vec<_> = std::env::vars_os().map(|(key, _)| key).collect();
+    keys.extend(command.get_envs().map(|(key, _)| key.to_owned()));
+    for key in keys {
+        if key.to_string_lossy().starts_with("KITSUNE_") {
+            command.env_remove(key);
+        }
+    }
 }
 
 pub(crate) fn execute(
@@ -279,13 +336,7 @@ fn run(
     operation.validate()?;
     check_execution(cancelled, started, budget)?;
     // Also remove explicitly injected overrides in private test commands.
-    let mut keys: Vec<_> = std::env::vars_os().map(|(key, _)| key).collect();
-    keys.extend(command.get_envs().map(|(key, _)| key.to_owned()));
-    for key in keys {
-        if key.to_string_lossy().starts_with("KITSUNE_") {
-            command.env_remove(key);
-        }
-    }
+    strip_local_environment(&mut command);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

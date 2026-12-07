@@ -10,6 +10,7 @@ use crate::api::schema::{
 
 mod agent;
 mod api;
+mod attachment;
 mod completion;
 mod integration;
 mod notification;
@@ -79,6 +80,10 @@ pub fn maybe_run(args: &[String]) -> std::io::Result<CommandOutcome> {
     let Some(command) = args.get(1).map(|arg| arg.as_str()) else {
         return Ok(CommandOutcome::NotCli);
     };
+
+    if command == "attachment" {
+        return attachment::run(&args[1..]).map(CommandOutcome::Handled);
+    }
 
     if spec::print_requested_help(args)? {
         return Ok(CommandOutcome::Handled(0));

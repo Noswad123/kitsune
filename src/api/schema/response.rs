@@ -38,6 +38,24 @@ pub struct ErrorBody {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseResult {
+    AttachmentInfo {
+        attachment: super::AttachmentInfo,
+    },
+    AttachmentList {
+        attachments: Vec<super::AttachmentInfo>,
+    },
+    AttachmentRead {
+        attachment: super::AttachmentInfo,
+        frames: Vec<super::AttachmentFrame>,
+        next_cursor: Option<u64>,
+        reset_required: bool,
+    },
+    /// Acceptance into the local bounded queue, not remote delivery or application.
+    AttachmentWritten {
+        attachment_id: String,
+        generation: u64,
+        accepted_bytes: u32,
+    },
     RuntimeDescription {
         runtime: Box<super::RuntimeDescription>,
     },

@@ -25,6 +25,13 @@ pub(crate) fn request_skips_default_workspace(request: &Request) -> bool {
         || matches!(
             &request.method,
             Method::ServerStop(_)
+                | Method::AttachmentOpen(_)
+                | Method::AttachmentList(_)
+                | Method::AttachmentInspect(_)
+                | Method::AttachmentRead(_)
+                | Method::AttachmentWrite(_)
+                | Method::AttachmentResize(_)
+                | Method::AttachmentClose(_)
                 | Method::ServerAgentManifests(_)
                 | Method::ServerReloadAgentManifests(_)
                 | Method::TerminalInspect(_)

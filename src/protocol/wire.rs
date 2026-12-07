@@ -19,6 +19,9 @@ pub const PROTOCOL_VERSION: u32 = 18;
 /// rejected to prevent denial-of-service via oversized length prefixes.
 pub const MAX_FRAME_SIZE: usize = 2 * 1024 * 1024;
 
+/// Structured client-local failure carried by ServerShutdown, not terminal text.
+pub const EMBEDDED_RENDER_LIMIT_REASON: &str = "embedded_frame_too_large";
+
 /// Maximum allowed server-to-client frame payload when Kitty graphics are enabled.
 /// Normal traffic keeps `MAX_FRAME_SIZE`; this larger cap is only for explicit
 /// image payloads that are naturally much larger after base64 encoding.

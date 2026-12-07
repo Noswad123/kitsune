@@ -56,6 +56,7 @@ async fn runtime_describe_is_stable_atomic_neutral_and_uses_captured_session() {
     assert_eq!(runtime["runtime_control"], json!({"version":1}));
     assert!(!app.state.embedded_attachment_available);
     assert!(runtime.get("embedded_attachment").is_none());
+    assert!(runtime.get("attachment_stream").is_none());
     assert_eq!(runtime["version"], crate::build_info::version());
     assert_eq!(runtime["protocol"], crate::protocol::PROTOCOL_VERSION);
     uuid::Uuid::parse_str(runtime["incarnation"].as_str().unwrap()).unwrap();
@@ -84,6 +85,20 @@ async fn runtime_describe_is_stable_atomic_neutral_and_uses_captured_session() {
     assert!(app.event_rx.try_recv().is_err());
     assert!(app.session_save_deadline.is_none());
     app.state.assert_invariants_for_test();
+}
+
+#[tokio::test]
+async fn attachment_stream_requires_headless_admission_and_platform_support() {
+    let mut app = app_from_state(inventory_state());
+    assert!(describe(&mut app).get("attachment_stream").is_none());
+    app.state.embedded_attachment_available = true;
+    let runtime = describe(&mut app);
+    if crate::platform::capabilities().attachment_stream {
+        assert_eq!(runtime["attachment_stream"], json!({"version":1}));
+    } else {
+        assert!(runtime.get("attachment_stream").is_none());
+    }
+    assert_eq!(runtime["embedded_attachment"], json!({"version":1}));
 }
 
 #[tokio::test]

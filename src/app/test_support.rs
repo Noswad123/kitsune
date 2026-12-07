@@ -125,7 +125,15 @@ pub(crate) fn app_from_state(state: AppState) -> App {
     let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
     let (_, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let now = Instant::now();
+    let render_notify = Arc::new(tokio::sync::Notify::new());
+    let render_dirty = Arc::new(AtomicBool::new(false));
+    let attachments = crate::remote::attachments::Manager::new(
+        state.runtime_incarnation.clone(),
+        render_dirty.clone(),
+        render_notify.clone(),
+    );
     App {
+        attachments,
         state,
         terminal_runtimes: crate::terminal::TerminalRuntimeRegistry::new(),
         event_tx,
@@ -166,8 +174,8 @@ pub(crate) fn app_from_state(state: AppState) -> App {
         last_render_at: None,
         pressed_terminal_keys: Default::default(),
         suppressed_repeat_keys: Default::default(),
-        render_notify: Arc::new(tokio::sync::Notify::new()),
-        render_dirty: Arc::new(AtomicBool::new(false)),
+        render_notify,
+        render_dirty,
         full_redraw_pending: false,
         overlay_panes: Default::default(),
         local_terminal_notifications: false,

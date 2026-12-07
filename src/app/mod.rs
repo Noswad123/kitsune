@@ -90,6 +90,8 @@ impl PaneClickState {
 }
 
 pub struct App {
+    /// Drop first: cancel/join transports before local state and terminal runtime teardown.
+    pub(crate) attachments: crate::remote::attachments::Manager,
     pub state: AppState,
     pub(crate) terminal_runtimes: crate::terminal::TerminalRuntimeRegistry,
     pub event_tx: mpsc::Sender<AppEvent>,
@@ -691,6 +693,11 @@ impl App {
             toast_deadline: None,
             copy_feedback_deadline: None,
             last_api_notification_at: None,
+            attachments: crate::remote::attachments::Manager::new(
+                state.runtime_incarnation.clone(),
+                render_dirty.clone(),
+                render_notify.clone(),
+            ),
             state,
             terminal_runtimes: restored_terminal_runtimes,
             event_tx,

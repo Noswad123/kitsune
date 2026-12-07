@@ -74,6 +74,29 @@ controls/read facades retire globally; four legacy pane hooks retain the old
 external error precedence only in external mode. Offline compatibility alone uses
 `kitsune agent explain --file <capture-path> --agent <kind> --json`.
 
+## Managed remote attachments
+
+An already-running local Kitsune server can own remote presentation connections
+through `attachment open/list/inspect/read/write/resize/close`. For example:
+
+```sh
+kitsune --session <local-session> attachment open <target> \
+  --remote-session <remote-session> --expected-incarnation <owner> --cols 100 --rows 30
+```
+
+Get the owner from remote discovery first. Open is asynchronous; inspect returns
+its state and read returns bounded revisioned base64 ANSI frames, not host-terminal
+output. Writes acknowledge local queue acceptance only. Close stops presentation
+transport rather than remote workloads. No local pane or workspace is fabricated.
+
+The framed bridge reports checked admission explicitly. The server manager
+rejects self-owner aliases and stale owners, enforces bounds, and handles cleanup.
+The machine-sidebar/VT presentation and outer-control input boundary are separate
+from this API and are not rendered by it yet.
+
+See [Managed remote attachments](../../ATTACHMENTS.md) for the commands, state,
+replay, limits, and trust contracts.
+
 ## Bounded SSH runtime control
 
 The one-shot control commands use an explicit remote session, not the session

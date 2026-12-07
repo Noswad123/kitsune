@@ -1,6 +1,7 @@
 use crate::api::schema::{
-    EmbeddedAttachmentDescriptor, ResponseResult, RuntimeControlDescriptor, RuntimeDescription,
-    RuntimeFocusWorkspaceParams, RuntimeWorkspaceInfo, WorkspaceWorktreeInfo,
+    AttachmentStreamDescriptor, EmbeddedAttachmentDescriptor, ResponseResult,
+    RuntimeControlDescriptor, RuntimeDescription, RuntimeFocusWorkspaceParams,
+    RuntimeWorkspaceInfo, WorkspaceWorktreeInfo, ATTACHMENT_STREAM_VERSION,
     EMBEDDED_ATTACHMENT_VERSION, RUNTIME_CONTROL_VERSION,
 };
 use crate::app::App;
@@ -10,6 +11,11 @@ use super::responses::{encode_error, encode_success};
 impl App {
     pub(super) fn handle_runtime_describe(&self, id: String) -> String {
         let runtime = RuntimeDescription {
+            attachment_stream: (self.state.embedded_attachment_available
+                && crate::platform::capabilities().attachment_stream)
+                .then_some(AttachmentStreamDescriptor {
+                    version: ATTACHMENT_STREAM_VERSION,
+                }),
             embedded_attachment: self.state.embedded_attachment_available.then_some(
                 EmbeddedAttachmentDescriptor {
                     version: EMBEDDED_ATTACHMENT_VERSION,

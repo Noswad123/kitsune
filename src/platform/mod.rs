@@ -130,8 +130,66 @@ pub(crate) fn nonblocking_child_pipes(
 #[cfg(not(windows))]
 fn configure_background_command_platform(_command: &mut std::process::Command) {}
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) struct BridgeStdioGuard;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl BridgeStdioGuard {
+    pub(crate) fn input_closed(&self) -> std::io::Result<bool> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "attachment streams are unsupported",
+        ))
+    }
+    pub(crate) fn read_input(&self, _bytes: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "attachment streams are unsupported",
+        ))
+    }
+    pub(crate) fn write_output(&self, _bytes: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "attachment streams are unsupported",
+        ))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn connect_bridge_stream(
+    _path: &std::path::Path,
+    _deadline: std::time::Instant,
+    _stdio: &BridgeStdioGuard,
+) -> std::io::Result<crate::ipc::LocalStream> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "attachment streams are unsupported",
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn nonblocking_bridge_stdio() -> std::io::Result<BridgeStdioGuard> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "attachment streams are unsupported",
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn nonblocking_child_streams(
+    _stdin: &std::process::ChildStdin,
+    _stdout: &std::process::ChildStdout,
+    _stderr: &std::process::ChildStderr,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "attachment streams are unsupported",
+    ))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlatformCapabilities {
+    pub(crate) attachment_stream: bool,
     pub(crate) live_handoff: bool,
     pub(crate) remote_attach: bool,
     pub(crate) direct_terminal_attach: bool,
@@ -140,6 +198,7 @@ pub(crate) struct PlatformCapabilities {
 
 pub(crate) const fn capabilities() -> PlatformCapabilities {
     PlatformCapabilities {
+        attachment_stream: cfg!(any(target_os = "linux", target_os = "macos")),
         live_handoff: cfg!(unix),
         remote_attach: cfg!(unix),
         direct_terminal_attach: cfg!(unix),

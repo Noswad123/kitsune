@@ -328,6 +328,13 @@ fn handle_request(
 
 fn api_method_name(method: &Method) -> &'static str {
     match method {
+        Method::AttachmentOpen(_) => "attachment.open",
+        Method::AttachmentList(_) => "attachment.list",
+        Method::AttachmentInspect(_) => "attachment.inspect",
+        Method::AttachmentRead(_) => "attachment.read",
+        Method::AttachmentWrite(_) => "attachment.write",
+        Method::AttachmentResize(_) => "attachment.resize",
+        Method::AttachmentClose(_) => "attachment.close",
         Method::Ping(_) => "ping",
         Method::ServerStop(_) => "server.stop",
         Method::ServerLiveHandoff(_) => "server.live_handoff",
@@ -1487,5 +1494,42 @@ mod pane_graphics_request_tests {
         let encoded = r#"{"id":"duplicate","method":"ping","method":"pane.graphics.stream","params":{"pane_id":"pane_1"}}"#;
 
         assert!(serde_json::from_str::<Request>(encoded).is_err());
+    }
+}
+
+#[cfg(test)]
+mod attachment_request_tests {
+    use super::*;
+
+    #[test]
+    fn neutral_attachment_catalog_and_bootstrap_classifications() {
+        let common = serde_json::json!({"attachment_id":"opaque", "generation":7});
+        for (name, params) in [
+            (
+                "attachment.open",
+                serde_json::json!({"target":"fixture", "session":"remote", "expected_incarnation":"owner", "cols":80, "rows":24}),
+            ),
+            ("attachment.list", serde_json::json!({})),
+            ("attachment.inspect", common.clone()),
+            ("attachment.read", common.clone()),
+            (
+                "attachment.write",
+                serde_json::json!({"attachment_id":"opaque", "generation":7, "data_base64":"eA=="}),
+            ),
+            (
+                "attachment.resize",
+                serde_json::json!({"attachment_id":"opaque", "generation":7, "cols":80, "rows":24}),
+            ),
+            ("attachment.close", common),
+        ] {
+            let request: Request = serde_json::from_value(
+                serde_json::json!({"id":"attachment", "method":name, "params":params}),
+            )
+            .unwrap();
+            assert_eq!(api_method_name(&request.method), name);
+            assert!(crate::api::request_skips_default_workspace(&request));
+            assert!(!crate::api::request_changes_ui(&request));
+            assert!(crate::api::schema::retired_request_response(&request).is_none());
+        }
     }
 }

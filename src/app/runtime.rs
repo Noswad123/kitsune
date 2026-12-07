@@ -360,6 +360,7 @@ impl App {
     }
 
     pub(crate) fn expire_due_metadata(&mut self, now: Instant) -> bool {
+        self.attachments.poll();
         let Some(deadline) = self
             .agent_metadata_deadline
             .filter(|deadline| now >= *deadline)
@@ -523,6 +524,7 @@ impl App {
         };
 
         [
+            self.attachments.next_deadline(now),
             include_resize_poll.then_some(self.next_resize_poll),
             self.config_diagnostic_deadline,
             self.toast_deadline,

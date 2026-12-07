@@ -13,6 +13,186 @@ use super::{
 };
 
 const PROC_PGRP_ONLY: u32 = 2;
+
+pub(crate) fn nonblocking_child_streams(
+    stdin: &std::process::ChildStdin,
+    stdout: &std::process::ChildStdout,
+    stderr: &std::process::ChildStderr,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    nonblocking_child_pipes(stdout, stderr)?;
+    set_nonblocking_fd(stdin.as_raw_fd()).map(|_| ())
+}
+
+fn set_nonblocking_fd(fd: RawFd) -> std::io::Result<i32> {
+    // SAFETY: Callers borrow live pipe descriptors for the operation.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(flags)
+}
+
+pub(crate) struct BridgeStdioGuard(Vec<(RawFd, i32)>);
+
+impl BridgeStdioGuard {
+    pub(crate) fn input_closed(&self) -> std::io::Result<bool> {
+        let mut fd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: A valid pollfd is borrowed for one non-consuming poll.
+        if unsafe { libc::poll(&mut fd, 1, 0) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        Ok(fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0)
+    }
+    pub(crate) fn read_input(&self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        // SAFETY: The borrowed buffer is writable for its length.
+        let n = unsafe { libc::read(libc::STDIN_FILENO, bytes.as_mut_ptr().cast(), bytes.len()) };
+        if n < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+    pub(crate) fn write_output(&self, bytes: &[u8]) -> std::io::Result<usize> {
+        // SAFETY: The borrowed buffer is readable for its length.
+        let n = unsafe { libc::write(libc::STDOUT_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+        if n < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+}
+
+/// Deferred connect owns its descriptor throughout. Readiness and SO_ERROR
+/// alone do not establish a connected peer after a saturated-backlog retry.
+pub(crate) fn connect_bridge_stream(
+    path: &std::path::Path,
+    deadline: std::time::Instant,
+    stdio: &BridgeStdioGuard,
+) -> std::io::Result<crate::ipc::LocalStream> {
+    use interprocess::local_socket::{ConnectOptions, GenericFilePath, ToFsName};
+    use interprocess::os::unix::uds_local_socket::Stream;
+    use std::os::fd::AsRawFd;
+    use std::{
+        io,
+        time::{Duration, Instant},
+    };
+
+    loop {
+        if stdio.input_closed()? {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "bridge parent closed input",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "bridge admission timed out",
+            ));
+        }
+        let stream = match ConnectOptions::new()
+            .name(path.to_fs_name::<GenericFilePath>()?)
+            .wait_mode(interprocess::ConnectWaitMode::Deferred)
+            .nonblocking_stream(true)
+            .connect_sync_as::<Stream>()
+        {
+            Ok(stream) => stream,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        loop {
+            if stdio.input_closed()? {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "bridge parent closed input",
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "bridge admission timed out",
+                ));
+            }
+            if let Some(error) = stream.inner().take_error()? {
+                return Err(error);
+            }
+            match stream.inner().peer_addr() {
+                Ok(_) => return Ok(crate::ipc::LocalStream::UdSocket(stream)),
+                Err(error) if error.raw_os_error() == Some(libc::ENOTCONN) => {}
+                Err(error) => return Err(error),
+            }
+            let mut fds = [
+                libc::pollfd {
+                    fd: stream.inner().as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: libc::STDIN_FILENO,
+                    events: 0,
+                    revents: 0,
+                },
+            ];
+            let millis = remaining.min(Duration::from_millis(10)).as_millis() as i32;
+            // SAFETY: Both borrowed descriptors and pollfd entries remain live.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) } < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if fds[0].revents != 0 {
+                if let Some(error) = stream.inner().take_error()? {
+                    return Err(error);
+                }
+                match stream.inner().peer_addr() {
+                    Ok(_) => continue,
+                    Err(error) if error.raw_os_error() == Some(libc::ENOTCONN) => break,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+pub(crate) fn nonblocking_bridge_stdio() -> std::io::Result<BridgeStdioGuard> {
+    let mut guard = BridgeStdioGuard(Vec::new());
+    for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO] {
+        guard.0.push((fd, set_nonblocking_fd(fd)?));
+    }
+    Ok(guard)
+}
+
+impl Drop for BridgeStdioGuard {
+    fn drop(&mut self) {
+        for &(fd, flags) in &self.0 {
+            // SAFETY: Standard descriptors remain owned by the process.
+            if unsafe { libc::fcntl(fd, libc::F_SETFL, flags) } < 0 {
+                tracing::warn!(error = %std::io::Error::last_os_error(), "could not restore bridge stdio flags");
+            }
+        }
+    }
+}
 const SERVER_NOFILE_LIMIT_TARGET: libc::rlim_t = 8192;
 
 pub(crate) fn configure_owned_process_group(command: &mut Command) -> std::io::Result<()> {

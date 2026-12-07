@@ -50,7 +50,7 @@ use crate::protocol::{
 use crate::server::client_accept::{
     accept_pending_client_connections, reject_pending_client_connections,
 };
-use crate::server::client_transport::ServerEvent;
+use crate::server::client_transport::{ClientWriter, ServerEvent};
 use crate::server::clients::{
     events_include_interaction, latest_app_client, render_targets, terminal_stream_client_ids,
     ClientConnection, ClientConnectionMode, DeferredRender,
@@ -70,8 +70,6 @@ use pane_graphics::RetainedGraphicsOutcome;
 
 #[cfg(test)]
 use crate::protocol::RenderEncoding;
-#[cfg(test)]
-use crate::server::client_transport::ClientWriter;
 #[cfg(test)]
 use std::fs;
 
@@ -2017,6 +2015,35 @@ impl HeadlessServer {
         Ok(framed)
     }
 
+    /// Queue one reliable terminal failure before dropping this client's writers.
+    /// The writer drains control messages before renders and before sender teardown.
+    fn notify_embedded_render_limit(
+        client_id: u64,
+        client: &ClientConnection,
+        writer: &ClientWriter,
+    ) -> bool {
+        if !client.embedded_app || !client.is_full_app_client() {
+            return false;
+        }
+        let message = ServerMessage::ServerShutdown {
+            reason: Some(protocol::EMBEDDED_RENDER_LIMIT_REASON.into()),
+        };
+        match Self::frame_server_message(&message) {
+            Ok(framed) => {
+                if writer.control.send(framed).is_err() {
+                    debug!(
+                        client_id,
+                        "embedded render-limit control writer disconnected"
+                    );
+                }
+            }
+            Err(error) => {
+                warn!(client_id, %error, "could not encode embedded render-limit failure")
+            }
+        }
+        true
+    }
+
     /// Sends a message to all connected clients.
     /// Broken connections are tracked and cleaned up.
     fn send_to_all_clients(&mut self, msg: ServerMessage) {
@@ -3098,6 +3125,9 @@ impl HeadlessServer {
                 );
                 crate::render_prof::event("retained_send_fallback.serialize_oversized");
                 crate::render_prof::duration_since("retained_send.serialize", serialize_started);
+                if Self::notify_embedded_render_limit(client_id, client, &writer) {
+                    broken_clients.push(client_id);
+                }
                 return false;
             }
             Err(err) => {
@@ -3396,6 +3426,9 @@ impl HeadlessServer {
                         Ok(framed) => framed,
                         Err(err) => {
                             warn!(client_id, err = %err, "failed to serialize text-only frame for client");
+                            if matches!(err, protocol::FramingError::Oversized { .. }) {
+                                Self::notify_embedded_render_limit(client_id, client, &writer);
+                            }
                             broken_clients.push(client_id);
                             crate::render_prof::event("full_render.serialize_error");
                             crate::render_prof::duration_since(
@@ -3417,6 +3450,9 @@ impl HeadlessServer {
                     );
                     crate::render_prof::event("full_render.serialize_oversized");
                     crate::render_prof::duration_since("full_render.serialize", serialize_started);
+                    if Self::notify_embedded_render_limit(client_id, client, &writer) {
+                        broken_clients.push(client_id);
+                    }
                     continue;
                 }
                 Err(err) => {
@@ -4035,6 +4071,8 @@ mod tests {
     mod empty_attachment_tests;
     #[path = "pane_graphics.rs"]
     mod pane_graphics_tests;
+    #[path = "render_limit.rs"]
+    mod render_limit_tests;
     #[path = "runtime_control.rs"]
     mod runtime_control_tests;
 

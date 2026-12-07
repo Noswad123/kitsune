@@ -30,6 +30,7 @@ pub(super) fn command() -> Command {
         .subcommand(config_command())
         .subcommand(server_command())
         .subcommand(api_command())
+        .subcommand(attachment_command())
         .subcommand(remote_command())
         .subcommand(workspace_command())
         .subcommand(worktree_command())
@@ -60,6 +61,15 @@ pub(super) fn print_requested_help(args: &[String]) -> std::io::Result<bool> {
 }
 
 fn write_requested_help(args: &[String], output: &mut impl Write) -> std::io::Result<bool> {
+    if args.get(1).map(String::as_str) == Some("attachment") {
+        if let Err(error) = attachment_command().try_get_matches_from(&args[1..]) {
+            if error.kind() == clap::error::ErrorKind::DisplayHelp {
+                write!(output, "{error}")?;
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
     let Some(help_index) = args
         .iter()
         .position(|arg| matches!(arg.as_str(), "--help" | "-h"))
@@ -225,6 +235,57 @@ pub(super) fn remote_command() -> Command {
                         .help("Exact runtime incarnation returned by remote describe"),
                 ),
         )
+}
+
+pub(super) fn attachment_command() -> Command {
+    let opaque = |arg: Arg| arg.value_parser(clap::builder::NonEmptyStringValueParser::new());
+    let dimensions = |command: Command, defaults: bool| {
+        let cols = option("cols", "N").value_parser(clap::value_parser!(u16).range(1..=512));
+        let rows = option("rows", "N").value_parser(clap::value_parser!(u16).range(1..=256));
+        if defaults {
+            command
+                .arg(cols.default_value("80"))
+                .arg(rows.default_value("24"))
+        } else {
+            command.arg(cols.required(true)).arg(rows.required(true))
+        }
+    };
+    let target = |command: Command| {
+        command
+            .arg(
+                opaque(required("attachment_id", "ID"))
+                    .help("Exact opaque attachment ID; no aliases"),
+            )
+            .arg(
+                option("generation", "G")
+                    .required(true)
+                    .value_parser(clap::value_parser!(u64).range(1..)),
+            )
+    };
+    Command::new("attachment")
+        .bin_name(crate::product::command("attachment"))
+        .about("Manage remote attachments through the existing local server (JSON output)")
+        .disable_help_subcommand(true)
+        .subcommand_required(true)
+        .subcommand(dimensions(Command::new("open")
+            .about("Open a server-owned remote attachment")
+            .arg(opaque(required("target", "TARGET")))
+            .arg(opaque(option("remote-session", "REMOTE").required(true))
+                .help("Explicit remote session, distinct from local --session routing"))
+            .arg(opaque(option("expected-incarnation", "TOKEN").required(true)))
+            .arg(opaque(option("binary", "PROGRAM").default_value("kitsune"))), true))
+        .subcommand(Command::new("list").about("List local server attachments"))
+        .subcommand(target(Command::new("inspect").about("Inspect an exact attachment generation")))
+        .subcommand(target(Command::new("read")
+            .about("Read complete base64 ANSI frames as JSON; never decode to the physical terminal")
+            .arg(option("after", "CURSOR").value_parser(clap::value_parser!(u64)))
+            .arg(option("max-bytes", "N").default_value("4194304")
+                .value_parser(clap::value_parser!(u32).range(1024..=4194304)))))
+        .subcommand(target(Command::new("write")
+            .about("Queue base64 input locally; success does not mean remotely applied")
+            .arg(opaque(option("data-base64", "DATA").required(true)))))
+        .subcommand(dimensions(target(Command::new("resize").about("Resize an attachment")), false))
+        .subcommand(target(Command::new("close").about("Cancel attachment transport, not remote workspaces")))
 }
 
 fn workspace_command() -> Command {

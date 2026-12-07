@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 mod agent_view;
 mod agents;
 mod annotations;
+mod attachments;
 mod command_submission;
 mod env;
 mod integration_views;
@@ -624,6 +625,15 @@ impl App {
                 );
             }
             Method::SessionSnapshot(_) => return self.handle_session_snapshot(request.id),
+            method @ (Method::AttachmentOpen(_)
+            | Method::AttachmentList(_)
+            | Method::AttachmentInspect(_)
+            | Method::AttachmentRead(_)
+            | Method::AttachmentWrite(_)
+            | Method::AttachmentResize(_)
+            | Method::AttachmentClose(_)) => {
+                return self.handle_attachment_request(request.id, method)
+            }
             Method::RuntimeDescribe(_) => return self.handle_runtime_describe(request.id),
             Method::RuntimeFocusWorkspace(params) => {
                 return self.handle_runtime_focus_workspace(request.id, params)

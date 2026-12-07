@@ -548,6 +548,20 @@ fn main() -> io::Result<()> {
             std::process::exit(2);
         }
     };
+    if args.get(1).map(String::as_str) == Some("client-bridge") {
+        let options = match client::bridge::parse_options(&args[2..]) {
+            Ok(options) => options,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        };
+        validate_embedded_destination(
+            parent_client_socket.as_deref(),
+            &server::socket_paths::client_socket_path(),
+        )?;
+        return client::bridge::run(options);
+    }
     let (args, remote_launch) = match remote::extract_remote_args(&args) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -625,6 +639,7 @@ fn main() -> io::Result<()> {
         println!("       {cli_name} server stop");
         println!("       {cli_name} server reload-config");
         println!("       {cli_name} api <subcommand> ...");
+        println!("       {cli_name} attachment <subcommand> ...");
         println!(
             "       {cli_name} remote describe <target> --session <name> [--binary <program>]"
         );
@@ -683,6 +698,10 @@ fn main() -> io::Result<()> {
                 "Pane control helpers over the socket API",
             ),
             ("session <subcommand>", "Manage named persistent sessions"),
+            (
+                "attachment <subcommand>",
+                "Manage remote attachments through the local server (JSON)",
+            ),
             (
                 "integration <subcommand>",
                 "Manage built-in agent integrations",
@@ -759,6 +778,8 @@ fn main() -> io::Result<()> {
             && ![
                 "server",
                 "client",
+                "client-bridge",
+                "attachment",
                 "remote-client-bridge",
                 "status",
                 "config",

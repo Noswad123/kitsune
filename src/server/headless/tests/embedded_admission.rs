@@ -135,6 +135,96 @@ fn next_event(server: &mut HeadlessServer) -> ServerEvent {
 }
 
 #[tokio::test]
+async fn embedded_render_limit_control_survives_actual_writer_teardown() {
+    let mut fixture = Fixture::new();
+    let mut state = AppState::test_new();
+    state.workspaces = vec![crate::workspace::Workspace::test_new("remote-work")];
+    state.active = Some(0);
+    state.ensure_test_terminals();
+    let pane = state.workspaces[0].focused_pane_id().unwrap();
+    let terminal = state.terminal_id_for_pane(0, pane).unwrap().clone();
+    let workspace_id = state.workspaces[0].id.clone();
+    let owner = state.runtime_incarnation.clone();
+    let mut app = app_from_state(state);
+    let (runtime, mut input) = crate::terminal::TerminalRuntime::test_with_channel(512, 256);
+    let generation = runtime.runtime_generation().to_owned();
+    app.terminal_runtimes.insert(terminal.clone(), runtime);
+    fixture.server = Some(HeadlessServer::new(app, &[], None, None).unwrap());
+    assert!(matches!(
+        fixture.connect(&ClientMessage::EmbeddedHello {
+            version: PROTOCOL_VERSION,
+            cols: 512,
+            rows: 256,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            requested_encoding: RenderEncoding::TerminalAnsi,
+            expected_incarnation: owner,
+        }),
+        ServerMessage::Welcome { error: None, .. }
+    ));
+    let server = fixture.server.as_mut().unwrap();
+    let event = next_event(server);
+    let id = match &event {
+        ServerEvent::ClientConnected { client_id, .. } => *client_id,
+        other => panic!("expected registration: {other:?}"),
+    };
+    server.handle_server_event(event);
+    let mut broken = Vec::new();
+    assert!(!server.send_retained_frame_to_client(
+        id,
+        super::render_limit_tests::alternating_frame(),
+        &mut broken
+    ));
+    assert_eq!(broken, vec![id]);
+    for id in broken {
+        server.remove_client_and_resize_if_needed(id);
+    }
+    assert!(server.clients.is_empty());
+    assert!(!server.should_quit.load(Ordering::Acquire) && !server.shutting_down);
+    assert_eq!(server.app.state.workspaces[0].id, workspace_id);
+    let runtime = server.app.terminal_runtimes.get(&terminal).unwrap();
+    assert_eq!(runtime.runtime_generation(), generation);
+    while input.try_recv().is_ok() {}
+    runtime
+        .try_send_bytes(Bytes::from_static(b"still-alive"))
+        .unwrap();
+    assert_eq!(
+        input.try_recv().unwrap(),
+        Bytes::from_static(b"still-alive")
+    );
+    server.app.state.assert_invariants_for_test();
+
+    // Exercise the real reliable writer queue, not just the test-channel adapter:
+    // removing all client senders must not erase its already queued close reason.
+    let mut received = false;
+    for _ in 0..16 {
+        match protocol::read_message::<_, ServerMessage>(
+            fixture.client.as_mut().unwrap(),
+            MAX_FRAME_SIZE,
+        )
+        .unwrap()
+        {
+            ServerMessage::ServerShutdown { reason } => {
+                assert_eq!(
+                    reason.as_deref(),
+                    Some(protocol::EMBEDDED_RENDER_LIMIT_REASON)
+                );
+                received = true;
+                break;
+            }
+            ServerMessage::Frame(_) | ServerMessage::Terminal(_) => {
+                panic!("oversized render must not reach client")
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        received,
+        "render-limit control was lost during writer teardown"
+    );
+}
+
+#[tokio::test]
 async fn actual_headless_listener_checks_app_owner_before_any_event_or_state_change() {
     for adversarial in [false, true] {
         let mut fixture = Fixture::new();
