@@ -5,7 +5,6 @@ use super::*;
 use crate::remote::attachment_protocol::{
     self as protocol, InputMessage, InputRecord, OutputMessage,
 };
-use crate::remote::control::{self, ControlOperation};
 
 const STARTUP_LIMIT: Duration = Duration::from_secs(10);
 const STDERR_LIMIT: usize = 64 * 1024;
@@ -28,7 +27,7 @@ fn diagnostic(bytes: &[u8]) -> String {
     }
     result
 }
-fn encode(message: InputMessage) -> Outcome<Vec<u8>> {
+pub(super) fn encode(message: InputMessage) -> Outcome<Vec<u8>> {
     protocol::encode_input(&InputRecord {
         version: protocol::VERSION,
         message,
@@ -36,14 +35,31 @@ fn encode(message: InputMessage) -> Outcome<Vec<u8>> {
     .map_err(|e| error("attachment_protocol", e.to_string()))
 }
 
+type PendingInput = Option<(Vec<u8>, usize, Option<(usize, u64)>)>;
+
+pub(super) fn discard_unsent(pending: &mut PendingInput, state: &mut Shared) {
+    if let Some((_, 0, Some((count, epoch)))) = pending {
+        if *epoch != state.input_epoch {
+            state.pending_bytes -= *count;
+            state.pending_messages -= 1;
+            *pending = None;
+        }
+    }
+}
+
 pub(super) fn run(
     endpoint: Endpoint,
     params: AttachmentOpenParams,
+    policy: OpeningPolicy,
+    parent: &str,
+    claims: &Claims,
     shared: Arc<Mutex<Shared>>,
     cancelled: &AtomicBool,
     wake: &Wake,
 ) -> Outcome<()> {
-    let result = run_inner(endpoint, params, shared, cancelled, wake);
+    let result = run_inner(
+        endpoint, params, policy, parent, claims, shared, cancelled, wake,
+    );
     // A requested close is successful once the owned process group has been dropped.
     if cancelled.load(Ordering::Acquire) {
         Ok(())
@@ -54,50 +70,68 @@ pub(super) fn run(
 
 fn run_inner(
     endpoint: Endpoint,
-    params: AttachmentOpenParams,
+    mut params: AttachmentOpenParams,
+    policy: OpeningPolicy,
+    parent: &str,
+    claims: &Claims,
     shared: Arc<Mutex<Shared>>,
     cancelled: &AtomicBool,
     wake: &Wake,
 ) -> Outcome<()> {
-    let description = control::execute(&endpoint, &ControlOperation::Describe, cancelled)
-        .map_err(|e| error(e.code, e.message))?;
-    let runtime = description
-        .get("result")
-        .and_then(|result| result.get("runtime"))
-        .ok_or_else(|| error("attachment_discovery", "runtime discovery did not succeed"))?;
+    let runtime = super::control::describe(&endpoint, cancelled)?;
     {
         let mut state = lock(&shared);
-        state.info.discovered_incarnation = runtime
-            .get("incarnation")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
+        state.info.discovered_incarnation = Some(runtime.incarnation.clone());
+        if matches!(&policy, OpeningPolicy::Discover) {
+            state.info.expected_incarnation = runtime.incarnation.clone();
+        }
         state.revision();
     }
-    if runtime
-        .get("incarnation")
-        .and_then(serde_json::Value::as_str)
-        != Some(params.expected_incarnation.as_str())
-        || runtime.get("session").and_then(serde_json::Value::as_str)
-            != Some(params.session.as_str())
+    if runtime.incarnation == parent {
+        return Err(error(
+            "attachment_self_owner",
+            "cannot attach this runtime to itself",
+        ));
+    }
+    if matches!(&policy, OpeningPolicy::Expected(expected) if expected != &runtime.incarnation)
+        || runtime.session != params.session
     {
         return Err(error(
             "runtime_incarnation_mismatch",
             "remote owner/session changed; no automatic refresh or retry",
         ));
     }
-    for capability in ["embedded_attachment", "attachment_stream"] {
-        if runtime
-            .get(capability)
-            .and_then(|value| value.get("version"))
-            .and_then(serde_json::Value::as_u64)
-            != Some(1)
-        {
-            return Err(error(
-                "attachment_unsupported",
-                format!("remote requires {capability} version 1"),
-            ));
-        }
+    if runtime
+        .embedded_attachment
+        .as_ref()
+        .is_none_or(|cap| cap.version != 1)
+        || runtime
+            .attachment_stream
+            .as_ref()
+            .is_none_or(|cap| cap.version != 1)
+    {
+        return Err(error(
+            "attachment_unsupported",
+            "remote requires embedded_attachment and attachment_stream version 1",
+        ));
     }
+    {
+        let mut state = lock(&shared);
+        claim(claims, &runtime.incarnation, &state.info.attachment_id)?;
+        params.expected_incarnation = runtime.incarnation.clone();
+        state.info.expected_incarnation = runtime.incarnation.clone();
+        state.fence_supported = runtime
+            .attachment_input_fence
+            .as_ref()
+            .is_some_and(|cap| cap.version == ATTACHMENT_INPUT_FENCE_VERSION);
+        state.runtime = Some(runtime);
+        state.inventory_at = Some(Instant::now());
+        state.control_completed = state.inventory_at;
+        state.inventory_revision += 1;
+        state.refreshing = false;
+        state.revision();
+    }
+    wake.signal();
     if cancelled.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -144,17 +178,36 @@ fn run_inner(
     let mut resync_deadline = None;
     let mut output = Vec::new();
     let mut diagnostics = Vec::new();
-    let mut pending: Option<(Vec<u8>, usize, Option<usize>)> = None;
+    let mut pending: PendingInput = None;
     let mut last_ping = Instant::now();
     let mut last_pong = Instant::now();
     let mut recovery_resize = false;
     let mut last_recovery: Option<Instant> = None;
     let mut stdout_eof = false;
+    let mut input_started = Instant::now();
     loop {
         if cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
         let now = Instant::now();
+        if lock(&shared)
+            .fence
+            .as_ref()
+            .is_some_and(|fence| !fence.acknowledged && now >= fence.deadline)
+        {
+            return Err(error(
+                "attachment_fence_deadline",
+                "remote input fence was not acknowledged within ten seconds",
+            ));
+        }
+        if pending.is_none() {
+            input_started = now;
+        } else if now.duration_since(input_started) >= STARTUP_LIMIT {
+            return Err(error(
+                "attachment_input_deadline",
+                "bridge input exceeded its write deadline; release delivery is not confirmed",
+            ));
+        }
         if !ready && now.duration_since(started) >= STARTUP_LIMIT {
             return Err(error(
                 "attachment_startup_deadline",
@@ -174,7 +227,25 @@ fn run_inner(
             ));
         }
         if pending.is_none() && ready {
-            let message = if recovery_resize {
+            let (fence, release) = {
+                let mut state = lock(&shared);
+                let fence = state
+                    .fence
+                    .as_mut()
+                    .filter(|fence| !fence.sent)
+                    .map(|fence| {
+                        fence.sent = true;
+                        fence.id.clone()
+                    });
+                let release = std::mem::take(&mut state.release);
+                (fence, release)
+            };
+            let message = if let Some(id) = fence {
+                // The fence includes release, so a coalesced release is satisfied too.
+                Some(InputMessage::InputFence { id })
+            } else if release {
+                Some(InputMessage::ReleaseInput {})
+            } else if recovery_resize {
                 recovery_resize = false;
                 let mut state = lock(&shared);
                 // Recover at the latest desired size, not a buffered frame's old size.
@@ -203,17 +274,23 @@ fn run_inner(
                 pending = Some((encode(message)?, 0, None));
             } else {
                 let mut state = lock(&shared);
-                if state.info.phase == AttachmentPhase::Ready {
-                    if let Some((record, count)) = state.input.pop_front() {
-                        pending = Some((record, 0, Some(count)));
+                if state.info.phase == AttachmentPhase::Ready && !state.release {
+                    if let Some(input) = state.input.pop_front() {
+                        pending = Some((input.record, 0, Some((input.count, input.epoch))));
                     }
                 }
             }
         }
+        // Hold the mailbox lock across the nonblocking write: cancellation and
+        // the first byte of an input record must have a single ordering point.
+        let mut state = lock(&shared);
+        discard_unsent(&mut pending, &mut state);
         if let Some((bytes, offset, input_count)) = &mut pending {
             match stdin.write(&bytes[*offset..]) {
                 Ok(0) => return Err(error("attachment_io", "bridge stdin closed")),
-                Ok(count) => *offset += count,
+                Ok(count) => {
+                    *offset += count;
+                }
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -222,14 +299,14 @@ fn run_inner(
                 Err(e) => return Err(io_error(e)),
             }
             if *offset == bytes.len() {
-                if let Some(count) = input_count {
-                    let mut state = lock(&shared);
+                if let Some((count, _)) = input_count {
                     state.pending_bytes -= *count;
                     state.pending_messages -= 1;
                 }
                 pending = None;
             }
         }
+        drop(state);
         // Exactly one bounded read per pipe per turn. A flooding peer cannot
         // starve cancellation, heartbeat, input, stderr limits or deadlines.
         let mut chunk = [0u8; 8192];
@@ -403,6 +480,28 @@ fn run_inner(
                     wake.signal();
                 }
                 OutputMessage::Pong {} if ready => last_pong = Instant::now(),
+                OutputMessage::InputFenceAck { id } if ready => {
+                    let mut state = lock(&shared);
+                    let Some(fence) = state.fence.as_mut() else {
+                        return Err(error(
+                            "attachment_fence_ack",
+                            "unsolicited input fence acknowledgement",
+                        ));
+                    };
+                    if !fence.sent
+                        || fence.acknowledged
+                        || fence.id != id
+                        || Instant::now() >= fence.deadline
+                    {
+                        return Err(error(
+                            "attachment_fence_ack",
+                            "late, duplicate or mismatched input fence acknowledgement",
+                        ));
+                    }
+                    fence.acknowledged = true;
+                    drop(state);
+                    wake.signal();
+                }
                 OutputMessage::Closed { .. } if ready => return Ok(()),
                 OutputMessage::Error { code, message } => {
                     return Err(error(&code, diagnostic(message.as_bytes())))

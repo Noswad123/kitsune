@@ -8,6 +8,65 @@ fn default_read_bytes() -> u32 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AttachmentConnectParams {
+    pub target: String,
+    pub session: String,
+    #[serde(default = "default_binary")]
+    pub binary: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AttachmentInventory {
+    pub target: AttachmentTarget,
+    pub revision: u64,
+    pub runtime: Option<super::RuntimeDescription>,
+    pub age_ms: Option<u64>,
+    pub stale: bool,
+    pub refreshing: bool,
+    pub error: Option<super::ErrorBody>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AttachmentFocusParams {
+    pub target: AttachmentTarget,
+    pub expected_incarnation: String,
+    pub workspace_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AttachmentOperationRef {
+    pub target: AttachmentTarget,
+    pub operation_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentFocusState {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Superseded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AttachmentFocusStatus {
+    pub operation: AttachmentOperationRef,
+    pub workspace_id: String,
+    pub expected_incarnation: String,
+    pub state: AttachmentFocusState,
+    pub error: Option<super::ErrorBody>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AttachmentPasteParams {
+    pub target: AttachmentTarget,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AttachmentOpenParams {
     pub target: String,
     pub session: String,
@@ -84,6 +143,8 @@ pub struct AttachmentInfo {
     pub status_revision: u64,
     pub target: String,
     pub session: String,
+    #[serde(default = "default_binary")]
+    pub binary: String,
     pub expected_incarnation: String,
     pub discovered_incarnation: Option<String>,
     pub requested_geometry: AttachmentGeometry,

@@ -48,6 +48,10 @@ struct Row {
 /// A background render may compute a smaller/mobile view, but must not adopt
 /// any of its clamps or replace the foreground client's successful-frame fence.
 pub(crate) struct SidebarPresentation {
+    managed: crate::app::managed_view::ManagedView,
+    inventories: Vec<super::machines::MachineInventory>,
+    mode: crate::app::Mode,
+    dialogs: crate::app::managed_view::DialogPresentation,
     embedded_app: bool,
     view: crate::app::state::ViewState,
     layout: SectionLayout,
@@ -67,6 +71,10 @@ pub(crate) struct SidebarPresentation {
 impl AppState {
     pub(crate) fn save_sidebar_presentation(&self) -> SidebarPresentation {
         SidebarPresentation {
+            managed: self.managed_view.clone(),
+            inventories: self.machine_inventories.clone(),
+            mode: self.mode,
+            dialogs: self.capture_dialog_presentation(),
             embedded_app: self.embedded_app,
             view: self.view.clone(),
             layout: self.sidebar_sections.clone(),
@@ -85,6 +93,10 @@ impl AppState {
     }
 
     pub(crate) fn restore_sidebar_presentation(&mut self, saved: SidebarPresentation) {
+        self.managed_view = saved.managed;
+        self.machine_inventories = saved.inventories;
+        self.mode = saved.mode;
+        self.restore_dialog_presentation(saved.dialogs);
         self.embedded_app = saved.embedded_app;
         self.view = saved.view;
         self.sidebar_sections = saved.layout;

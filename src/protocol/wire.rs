@@ -421,6 +421,8 @@ pub enum ClientMessage {
         requested_encoding: RenderEncoding,
         expected_incarnation: String,
     },
+    /// Ordered consumption barrier and checked release of this source's held keys.
+    InputFence { id: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -696,6 +698,8 @@ pub enum ServerMessage {
         /// Whether the ASCII input source should be active.
         active: bool,
     },
+    /// Only sent in response to InputFence; success means physical release delivery.
+    InputFenceResult { id: String, error: Option<String> },
 }
 
 // ---------------------------------------------------------------------------
@@ -1549,6 +1553,41 @@ mod tests {
         let (decoded, _): (ServerMessage, _) =
             bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
         assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn input_fence_is_append_only_without_changing_protocol_18_payloads() {
+        assert_eq!(PROTOCOL_VERSION, 18);
+        let config = bincode::config::standard();
+        assert_eq!(
+            bincode::serde::encode_to_vec(ClientMessage::Detach, config).unwrap(),
+            vec![4]
+        );
+        assert_eq!(
+            bincode::serde::encode_to_vec(
+                ServerMessage::PrefixInputSource { active: true },
+                config
+            )
+            .unwrap(),
+            vec![11, 1]
+        );
+        let request = ClientMessage::InputFence { id: "f".into() };
+        let encoded = bincode::serde::encode_to_vec(&request, config).unwrap();
+        assert_eq!(encoded, vec![11, 1, b'f']);
+        let (decoded, _): (ClientMessage, _) =
+            bincode::serde::decode_from_slice(&encoded, config).unwrap();
+        assert_eq!(decoded, request);
+        for error in [None, Some("release failed".to_owned())] {
+            let result = ServerMessage::InputFenceResult {
+                id: "f".into(),
+                error,
+            };
+            let encoded = bincode::serde::encode_to_vec(&result, config).unwrap();
+            assert_eq!(encoded[0], 12);
+            let (decoded, _): (ServerMessage, _) =
+                bincode::serde::decode_from_slice(&encoded, config).unwrap();
+            assert_eq!(decoded, result);
+        }
     }
 
     #[test]

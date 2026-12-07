@@ -104,32 +104,9 @@ pub(crate) fn create_wake_pipe() -> std::io::Result<WakePipe> {
 }
 
 #[cfg(unix)]
-pub(crate) fn drain_wake_fd(fd: RawFd) -> std::io::Result<()> {
-    let mut buf = [0u8; 64];
-    loop {
-        let read = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if read == 0 {
-            return Ok(());
-        }
-        if read > 0 {
-            continue;
-        }
-
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::WouldBlock {
-            return Ok(());
-        }
-        if err.kind() != std::io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
-}
-
-#[cfg(unix)]
 #[derive(Default)]
 pub(crate) struct PtyWakeReadiness {
     pub(crate) pty_read_ready: bool,
-    pub(crate) pty_write_ready: bool,
     pub(crate) wake_ready: bool,
 }
 
@@ -210,7 +187,6 @@ pub(crate) fn poll_pty_and_wake(
 
         return Ok(PtyWakeReadiness {
             pty_read_ready: pty_revents & (libc::POLLIN | libc::POLLHUP) != 0,
-            pty_write_ready: pty_revents & (libc::POLLOUT | libc::POLLHUP) != 0,
             wake_ready: wake_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0,
         });
     }

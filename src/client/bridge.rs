@@ -12,11 +12,15 @@ const OUTPUT_RECORD_LIMIT: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 enum BridgeFailure {
     RenderLimit,
+    Release,
 }
 
 impl std::fmt::Display for BridgeFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("embedded frame exceeds transport limit")
+        formatter.write_str(match self {
+            Self::RenderLimit => "embedded frame exceeds transport limit",
+            Self::Release => "checked input release failed",
+        })
     }
 }
 
@@ -30,6 +34,10 @@ fn failure_output(error: &io::Error) -> OutputMessage {
         Some(BridgeFailure::RenderLimit) => OutputMessage::Error {
             code: protocol::EMBEDDED_RENDER_LIMIT_REASON.into(),
             message: "embedded frame exceeds transport limit".into(),
+        },
+        Some(BridgeFailure::Release) => OutputMessage::Error {
+            code: "attachment_release_failed".into(),
+            message: "checked input release failed; reconnect before sending input".into(),
         },
         None => OutputMessage::Error {
             code: "bridge_closed".into(),
@@ -321,6 +329,24 @@ pub(crate) fn run(options: BridgeOptions) -> io::Result<()> {
     result.map(|_| ())
 }
 
+fn fence_result(
+    fence: Option<(String, bool, Instant)>,
+    id: String,
+    error: Option<String>,
+    now: Instant,
+) -> io::Result<Option<OutputMessage>> {
+    let Some((expected, explicit, deadline)) = fence else {
+        return Err(invalid("unsolicited input fence result"));
+    };
+    if id != expected || now >= deadline {
+        return Err(invalid("late or mismatched input fence result"));
+    }
+    if error.is_some() {
+        return Err(io::Error::other(BridgeFailure::Release));
+    }
+    Ok(explicit.then_some(OutputMessage::InputFenceAck { id }))
+}
+
 fn pump(
     stdio: &crate::platform::BridgeStdioGuard,
     stream: &mut crate::ipc::LocalStream,
@@ -337,7 +363,20 @@ fn pump(
     // One decoded private frame can wait behind the single encoded stdout
     // record. Stop socket reads there; never accumulate a frame/output deque.
     let mut frame_pending = None;
+    // One private request, including ordinary ReleaseInput, can await a receipt.
+    // The bool distinguishes negotiated fences from old parents' silent releases.
+    let mut fence: Option<(String, bool, Instant)> = None;
+    let mut fence_ack = None;
     loop {
+        if fence
+            .as_ref()
+            .is_some_and(|(_, _, deadline)| Instant::now() >= *deadline)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                BridgeFailure::Release,
+            ));
+        }
         check_liveness(Instant::now(), last_input, to_stdout)?;
         if !to_stdout.empty() {
             let result = stdio.write_output(&to_stdout.bytes[to_stdout.offset..]);
@@ -352,7 +391,7 @@ fn pump(
         }
         // Parsing/control remains live even when stdout is blocked. At most one
         // server-bound write and one line are retained under socket backpressure.
-        if !detaching && to_server.empty() {
+        if !detaching && to_server.empty() && fence.is_none() && fence_ack.is_none() {
             if let Some(end) = input.iter().position(|b| *b == b'\n') {
                 let record = wire::decode_input(&input[..=end])?;
                 input.drain(..=end);
@@ -363,6 +402,25 @@ fn pump(
                             .decode(data_base64)
                             .map_err(|_| invalid("invalid input bytes"))?,
                     }),
+                    InputMessage::Paste { data_base64 } => Some(ClientMessage::InputEvents {
+                        events: vec![crate::protocol::ClientInputEvent::Paste {
+                            text: String::from_utf8(
+                                STANDARD
+                                    .decode(data_base64)
+                                    .map_err(|_| invalid("invalid paste bytes"))?,
+                            )
+                            .map_err(|_| invalid("paste is not UTF-8"))?,
+                        }],
+                    }),
+                    InputMessage::ReleaseInput {} => {
+                        let id = uuid::Uuid::new_v4().to_string();
+                        fence = Some((id.clone(), false, Instant::now() + Duration::from_secs(10)));
+                        Some(ClientMessage::InputFence { id })
+                    }
+                    InputMessage::InputFence { id } => {
+                        fence = Some((id.clone(), true, Instant::now() + Duration::from_secs(10)));
+                        Some(ClientMessage::InputFence { id })
+                    }
                     InputMessage::Resize { cols, rows } => Some(ClientMessage::Resize {
                         cols,
                         rows,
@@ -408,6 +466,9 @@ fn pump(
         if frame_pending.is_none() {
             if let Some(message) = read_server(stream, server_buffer)? {
                 match message {
+                    ServerMessage::InputFenceResult { id, error } => {
+                        fence_ack = fence_result(fence.take(), id, error, Instant::now())?;
+                    }
                     ServerMessage::Terminal(frame) => frame_pending = Some(frame),
                     ServerMessage::MouseCapture { enabled } => {
                         mode.0 = enabled;
@@ -440,6 +501,11 @@ fn pump(
                     | ServerMessage::Notify { .. }
                     | ServerMessage::ReloadSoundConfig => {}
                 }
+            }
+        }
+        if to_stdout.empty() {
+            if let Some(ack) = fence_ack.take() {
+                to_stdout.replace(output_bytes(ack)?);
             }
         }
         queue_output(
@@ -511,6 +577,45 @@ fn check_liveness(now: Instant, last_input: Instant, output: &Pending) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_release_is_silent_for_old_parent_and_fence_ack_is_explicit_and_matched() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(10);
+        assert_eq!(
+            fence_result(Some(("f".into(), false, deadline)), "f".into(), None, now).unwrap(),
+            None
+        );
+        assert_eq!(
+            fence_result(Some(("f".into(), true, deadline)), "f".into(), None, now).unwrap(),
+            Some(OutputMessage::InputFenceAck { id: "f".into() })
+        );
+        assert!(fence_result(None, "f".into(), None, now).is_err());
+        assert!(fence_result(
+            Some(("f".into(), true, deadline)),
+            "wrong".into(),
+            None,
+            now
+        )
+        .is_err());
+        assert!(fence_result(
+            Some(("f".into(), true, deadline)),
+            "f".into(),
+            None,
+            deadline
+        )
+        .is_err());
+        let failure = fence_result(
+            Some(("f".into(), false, deadline)),
+            "f".into(),
+            Some("full".into()),
+            now,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(failure_output(&failure), OutputMessage::Error { code, .. } if code == "attachment_release_failed")
+        );
+    }
 
     #[test]
     fn render_limit_error_code_comes_from_typed_control_failure_not_error_text() {

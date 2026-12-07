@@ -13,6 +13,8 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 
 const CAPTURE_LIMIT: u64 = 8 * 1024 * 1024;
+const CHECKED_PASTE: &str = "fence-paste ctrl+/";
+const CHECKED_INPUT: &[u8] = b"\x1b[106;1:1u\x1b[200~fence-paste ctrl+/\x1b[201~\x1b[106;1:3u";
 
 struct OwnedChild(Child);
 
@@ -92,17 +94,18 @@ impl Fixture {
             );
             fs::write(fixture.root.join(format!("{role}.toml")), config).unwrap();
         }
-        // No startup files and no descendants: the configured shell only uses
-        // POSIX builtins, blocks in read, and exits on PTY EOF/HUP or fixture input.
+        // No startup files. The finite raw capture pipeline stays inside the owned
+        // PTY process group; the shell otherwise blocks in read until EOF/HUP.
         fixture.executable("hold", &format!(
-            "#!/bin/sh\nmarkers={}\ntrap 'printf stopped > \"$markers/exit-$$\"' 0\ntrap 'exit 0' HUP INT TERM\nprintf '%s' \"$$\" > \"$markers/shell-$$\"\nprintf 'fixture-ready\\n'\nwhile IFS= read -r line; do\n  [ \"$line\" = fixture-exit ] && exit 0\n  printf 'seen:%s\\n' \"$line\"\ndone\n",
-            quote(fixture.root.join("p").to_str().unwrap())
+            "#!/bin/sh\nmarkers={}\ntrap 'printf stopped > \"$markers/exit-$$\"' 0\ntrap 'exit 0' HUP INT TERM\nprintf '%s' \"$$\" > \"$markers/shell-$$\"\nprintf 'fixture-ready\\n'\nwhile IFS= read -r line; do\n  [ \"$line\" = fixture-exit ] && exit 0\n  if [ \"$line\" = fixture-enhanced ]; then\n    /bin/stty raw -echo || exit 94\n    printf '\\033[>15u\\033[?2004hENHANCED-READY\\r\\n'\n    /bin/dd bs=1 count={} 2>/dev/null | /usr/bin/od -An -v -tx1 > \"$markers/checked-$$\"\n    /bin/dd bs=1 count=10 2>/dev/null | /usr/bin/od -An -v -tx1 >> \"$markers/checked-$$\"\n    /bin/stty sane || exit 95\n    printf '\\033[<u\\033[?2004lENHANCED-DONE\\r\\n'\n    continue\n  fi\n  printf 'seen:%s\\n' \"$line\"\ndone\n",
+            quote(fixture.root.join("p").to_str().unwrap()),
+            CHECKED_INPUT.len() - 10,
         ));
         symlink("/usr/bin/env", fixture.root.join("b/env")).unwrap();
         // Preserve the production quoted remote command verbatim. Both shells
         // exec, so the manager's owned SSH child becomes the actual bridge.
         fixture.executable("b/ssh", &format!(
-            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n[ \"$#\" -eq 3 ] || exit 91\nshift\ncase \"$1\" in fixture-remote|alias-self) ;; *) exit 92 ;; esac\nprintf '%s\\n' \"$1\" >> {calls}\nprintf '%s' \"$$\" > {markers}/ssh-$$\nexec /usr/bin/env -i HOME={home} XDG_CONFIG_HOME={config} XDG_STATE_HOME={state} XDG_DATA_HOME={data} XDG_CACHE_HOME={cache} XDG_RUNTIME_DIR={runtime} TMPDIR={tmp} PATH={bin} SHELL=/bin/sh TERM=xterm-256color LANG=C LC_ALL=C /bin/sh -c \"$2\"\n",
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n[ \"$#\" -eq 3 ] || exit 91\nshift\ncase \"$1\" in fixture-remote|alias-self) ;; *) exit 92 ;; esac\ncase \"$2\" in *\"'client-bridge'\"*) kind=bridge ;; *\"'focus-workspace'\"*) kind=focus ;; *\"'describe'\"*) kind=describe ;; *) exit 93 ;; esac\nprintf '%s %s\\n' \"$kind\" \"$1\" >> {calls}\nprintf '%s' \"$$\" > {markers}/ssh-$$\nexec /usr/bin/env -i HOME={home} XDG_CONFIG_HOME={config} XDG_STATE_HOME={state} XDG_DATA_HOME={data} XDG_CACHE_HOME={cache} XDG_RUNTIME_DIR={runtime} TMPDIR={tmp} PATH={bin} SHELL=/bin/sh TERM=xterm-256color LANG=C LC_ALL=C /bin/sh -c \"$2\"\n",
             calls = quote(fixture.root.join("calls").to_str().unwrap()),
             markers = quote(fixture.root.join("p").to_str().unwrap()),
             home = quote(fixture.root.join("h/r").to_str().unwrap()),
@@ -264,6 +267,51 @@ impl Fixture {
         let encoded = STANDARD.encode(bytes);
         let result = self.attachment("write", id, generation, &["--data-base64", &encoded]);
         assert_eq!(result["accepted_bytes"].as_u64(), Some(bytes.len() as u64));
+    }
+
+    fn checked_input(&self) -> Vec<u8> {
+        let files: Vec<_> = fs::read_dir(self.root.join("p"))
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("checked-"))
+            .collect();
+        assert!(
+            files.len() <= 1,
+            "only the old workspace may enter raw capture"
+        );
+        let Some(file) = files.first() else {
+            return Vec::new();
+        };
+        assert!(
+            file.metadata().unwrap().len() <= 1024,
+            "raw byte proof must remain bounded"
+        );
+        fs::read_to_string(file.path())
+            .unwrap()
+            .split_whitespace()
+            .map(|hex| u8::from_str_radix(hex, 16).unwrap())
+            .collect()
+    }
+
+    fn expect_checked_input(&self, label: &str, expected: &[u8]) {
+        let deadline = self.deadline;
+        loop {
+            let actual = self.checked_input();
+            if actual == expected {
+                return;
+            }
+            let mismatch = actual
+                .iter()
+                .zip(expected)
+                .position(|(actual, expected)| actual != expected)
+                .or_else(|| {
+                    (actual.len() != expected.len()).then_some(actual.len().min(expected.len()))
+                });
+            assert!(Instant::now() < deadline,
+                "{label}: first differing byte {mismatch:?}; expected {} bytes {expected:02x?}; captured {} bytes {actual:02x?}",
+                expected.len(), actual.len());
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 
     fn live_markers(&self, prefix: &str) -> io::Result<Vec<i32>> {
@@ -435,6 +483,8 @@ fn managed_attachment_runs_actual_bridge_and_preserves_remote_native_input_and_w
         .is_none());
     assert_eq!(remote["embedded_attachment"]["version"], 1);
     assert_eq!(remote["attachment_stream"]["version"], 1);
+    assert_eq!(remote["attachment_control"]["version"], 1);
+    assert_eq!(remote["attachment_input_fence"]["version"], 1);
     let owner = remote["incarnation"].as_str().unwrap();
     assert_ne!(local["incarnation"], remote["incarnation"]);
     let cwd = fixture.root.to_str().unwrap();
@@ -540,12 +590,119 @@ fn managed_attachment_runs_actual_bridge_and_preserves_remote_native_input_and_w
                     .any(|part| part == b"seen:attachment-marker")
         })
     });
+    // Switch only this old workspace's shell to raw enhanced-keyboard/paste mode.
+    // Its capture blocks awaiting the held j key's release, which only the actual
+    // bridge/server InputFence path can supply before auxiliary workspace focus.
+    // The earlier typed command left a physical Enter press owned by the bridge.
+    // Balance it while releases still encode to no bytes in legacy mode. Start
+    // the raw-mode command as paste, so its newline creates no new held Enter.
+    // Otherwise the fence correctly releases Enter as well as j, in either order.
+    assert_eq!(
+        fixture.attachment("inspect", id, &generation, &[])["attachment"]["modes"]
+            ["kitty_report_all"],
+        false
+    );
+    fixture.write(id, &generation, b"\x1b[13;1:3u");
+    let enable = "fixture-enhanced\n";
+    let prepared = fixture.attachment("paste", id, &generation, &["--text", enable]);
+    assert_eq!(
+        prepared["accepted_bytes"].as_u64(),
+        Some(enable.len() as u64)
+    );
+    fixture.poll(
+        "old workspace requests enhanced keyboard and bracketed paste",
+        || {
+            let output = fixture.cli('r', &["pane", "read", first_pane, "--format", "text"]);
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .contains("ENHANCED-READY")
+                && fixture.attachment("inspect", id, &generation, &[])["attachment"]["modes"]
+                    ["kitty_report_all"]
+                    == true
+        },
+    );
+    fixture.write(id, &generation, b"\x1b[106u");
+    let pasted = fixture.attachment("paste", id, &generation, &["--text", CHECKED_PASTE]);
+    assert_eq!(
+        pasted["accepted_bytes"].as_u64(),
+        Some(CHECKED_PASTE.len() as u64)
+    );
+    fixture.expect_checked_input(
+        "old PTY physically consumed held press and literal bracketed paste",
+        &CHECKED_INPUT[..CHECKED_INPUT.len() - 10],
+    );
+    let operation = fixture.attachment(
+        "focus",
+        id,
+        &generation,
+        &["--expected-incarnation", owner, "--workspace-id", second_id],
+    );
+    let operation_id = operation["operation"]["operation_id"].as_str().unwrap();
+    fixture.poll(
+        "checked remote workspace focus succeeds after input fence ACK",
+        || {
+            let result = fixture.attachment(
+                "focus-status",
+                id,
+                &generation,
+                &["--operation-id", operation_id],
+            );
+            let state = &result["status"]["state"];
+            assert!(
+                !matches!(state.as_str(), Some("failed" | "superseded")),
+                "{result}"
+            );
+            state == "succeeded"
+        },
+    );
+    assert_eq!(fixture.describe('r')["focused_workspace_id"], second_id);
+    fixture.expect_checked_input(
+        "checked keyup reached the old PTY exactly once",
+        CHECKED_INPUT,
+    );
+    assert_eq!(fixture.checked_input(), CHECKED_INPUT);
+    fixture.write(id, &generation, b"after-fence-two\r");
+    fixture.poll(
+        "input continues in the newly focused remote workspace",
+        || {
+            let output = fixture.cli('r', &["pane", "read", second_pane, "--format", "text"]);
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .contains("seen:after-fence-two")
+        },
+    );
+    let old = fixture.cli('r', &["pane", "read", first_pane, "--format", "text"]);
+    assert!(old.status.success(), "{old:?}");
+    assert!(
+        !String::from_utf8(old.stdout)
+            .unwrap()
+            .contains("after-fence-two"),
+        "post-fence input must not retarget the old workspace"
+    );
     let calls = fs::read_to_string(fixture.root.join("calls")).unwrap();
     assert_eq!(
-        calls.lines().collect::<Vec<_>>(),
-        ["fixture-remote", "fixture-remote"],
-        "exactly discovery and one bridge, no retry/fallback"
+        calls
+            .lines()
+            .filter(|line| *line == "bridge fixture-remote")
+            .count(),
+        1,
+        "exactly one bridge, no retry/fallback"
     );
+    assert!(calls.lines().any(|line| line == "describe fixture-remote"));
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| *line == "focus fixture-remote")
+            .count(),
+        1,
+        "one checked mutation, no retries"
+    );
+    assert!(calls.lines().all(|line| matches!(
+        line,
+        "describe fixture-remote" | "bridge fixture-remote" | "focus fixture-remote"
+    )));
     fixture.attachment("close", id, &generation, &[]);
     fixture.poll("close completes worker cleanup", || {
         let info = fixture.attachment("inspect", id, &generation, &[]);
@@ -556,6 +713,20 @@ fn managed_attachment_runs_actual_bridge_and_preserves_remote_native_input_and_w
         fixture.live_markers("ssh-").unwrap().is_empty(),
         "closed must follow helper reaping"
     );
+    // Completion-based inventory refresh may legitimately race with close. After
+    // cleanup there must be exactly one bridge and no further SSH operations.
+    let calls = fs::read_to_string(fixture.root.join("calls")).unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| *line == "bridge fixture-remote")
+            .count(),
+        1
+    );
+    assert!(calls.lines().all(|line| matches!(
+        line,
+        "describe fixture-remote" | "bridge fixture-remote" | "focus fixture-remote"
+    )));
     let after = fixture.describe('r');
     assert_eq!(after["incarnation"], owner);
     let ids: Vec<_> = after["workspaces"]

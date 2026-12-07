@@ -96,7 +96,6 @@ fn mobile_foreground_promotion_requires_own_successful_frame_before_workspace_cl
 
 #[test]
 fn identical_machine_grid_requires_enqueued_frame_for_changed_identity_and_generation() {
-    use crate::ui::sidebar::machines::{self, RuntimeId};
     for change in ["workspace", "incarnation", "generation"] {
         let mut state = AppState::test_new();
         state.workspaces = vec![crate::workspace::Workspace::test_new("same label")];
@@ -104,16 +103,36 @@ fn identical_machine_grid_requires_enqueued_frame_for_changed_identity_and_gener
         state.active = Some(0);
         state.mode = app::Mode::Terminal;
         state.mouse_capture = true;
-        let mut inventory = machines::local_inventory(&state, false);
-        inventory.runtime = RuntimeId::Remote {
-            endpoint: "one".into(),
-            session: "session".into(),
-            incarnation: "old".into(),
-        };
-        inventory.generation = 7;
-        inventory.label = "same remote".into();
-        inventory.active = false;
-        state.machine_inventories.push(inventory);
+        // Preparation owns the machine projection; seed its catalog, not the derived rows.
+        state
+            .managed_view
+            .catalog
+            .push(crate::app::managed_view::CatalogEntry {
+                info: serde_json::from_value(serde_json::json!({
+                    "attachment_id": "fixture", "generation": 7, "phase": "ready",
+                    "status_revision": 1, "target": "same remote", "session": "default",
+                    "binary": "kitsune", "expected_incarnation": "old",
+                    "discovered_incarnation": "old",
+                    "requested_geometry": {"cols": 80, "rows": 24},
+                    "observed_geometry": {"cols": 80, "rows": 24},
+                    "modes": {"mouse_capture": false, "kitty_report_all": false,
+                        "prefix_input_source": false},
+                    "cache_valid": true, "first_cursor": 1, "last_cursor": 1, "error": null
+                }))
+                .unwrap(),
+                inventory: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "target": {"attachment_id": "fixture", "generation": 7},
+                        "revision": 1, "age_ms": 0, "stale": false, "refreshing": false,
+                        "error": null,
+                        "runtime": {"runtime_control": {"version": 1},
+                            "attachment_control": {"version": 1}, "incarnation": "old",
+                            "session": "session", "version": "fixture", "protocol": 1,
+                            "focused_workspace_id": null, "workspaces": []}
+                    }))
+                    .unwrap(),
+                ),
+            });
         let app = crate::app::test_support::app_from_state(state);
         let mut server = test_headless_server_with_app(app);
         let (writer, _control, output) = test_client_writer();
@@ -125,6 +144,8 @@ fn identical_machine_grid_requires_enqueued_frame_for_changed_identity_and_gener
         server.resize_shared_runtime_to_effective_size_before_input();
         server.render_and_stream();
         let baseline = read_server_frame(output.try_recv().unwrap());
+        assert_eq!(server.app.state.machine_inventories.len(), 1);
+        assert_eq!(server.app.state.machine_inventories[0].generation, 7);
         let displayed = server.app.state.machine_presentation.displayed.clone();
         server.render_and_stream();
         assert!(output.try_recv().is_err(), "unchanged grid should skip");
@@ -132,13 +153,20 @@ fn identical_machine_grid_requires_enqueued_frame_for_changed_identity_and_gener
         match change {
             "workspace" => server.app.state.workspaces[0].id.push_str("-replacement"),
             "incarnation" => {
-                server.app.state.machine_inventories[0].runtime = RuntimeId::Remote {
-                    endpoint: "one".into(),
-                    session: "session".into(),
-                    incarnation: "new".into(),
-                }
+                server.app.state.managed_view.catalog[0]
+                    .inventory
+                    .as_mut()
+                    .unwrap()
+                    .runtime
+                    .as_mut()
+                    .unwrap()
+                    .incarnation = "new".into();
             }
-            _ => server.app.state.machine_inventories[0].generation += 1,
+            _ => {
+                let entry = &mut server.app.state.managed_view.catalog[0];
+                entry.info.generation += 1;
+                entry.inventory.as_mut().unwrap().target.generation += 1;
+            }
         }
         server.clients[&1]
             .writer

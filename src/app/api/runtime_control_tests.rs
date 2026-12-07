@@ -91,12 +91,23 @@ async fn runtime_describe_is_stable_atomic_neutral_and_uses_captured_session() {
 async fn attachment_stream_requires_headless_admission_and_platform_support() {
     let mut app = app_from_state(inventory_state());
     assert!(describe(&mut app).get("attachment_stream").is_none());
+    assert!(describe(&mut app).get("attachment_control").is_none());
+    assert!(describe(&mut app).get("attachment_input_fence").is_none());
     app.state.embedded_attachment_available = true;
     let runtime = describe(&mut app);
+    #[cfg(unix)]
+    assert_eq!(
+        runtime.get("attachment_input_fence").is_some(),
+        crate::platform::capabilities().attachment_stream
+    );
+    #[cfg(not(unix))]
+    assert!(runtime.get("attachment_input_fence").is_none());
     if crate::platform::capabilities().attachment_stream {
         assert_eq!(runtime["attachment_stream"], json!({"version":1}));
+        assert_eq!(runtime["attachment_control"], json!({"version":1}));
     } else {
         assert!(runtime.get("attachment_stream").is_none());
+        assert!(runtime.get("attachment_control").is_none());
     }
     assert_eq!(runtime["embedded_attachment"], json!({"version":1}));
 }

@@ -122,12 +122,12 @@ pub fn osc_reset_default_color_sequence(kind: DefaultColorKind) -> &'static str 
 fn parse_rgb_color(value: &str) -> Option<RgbColor> {
     if let Some(rgb) = value.strip_prefix("rgb:") {
         let mut parts = rgb.split('/');
-        return Some(RgbColor {
+        let color = RgbColor {
             r: parse_hex_component(parts.next()?)?,
             g: parse_hex_component(parts.next()?)?,
             b: parse_hex_component(parts.next()?)?,
-        })
-        .filter(|_| parts.next().is_none());
+        };
+        return parts.next().is_none().then_some(color);
     }
 
     if let Some(hex) = value.strip_prefix('#') {
@@ -160,6 +160,30 @@ fn parse_hex_component(component: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb_colors_require_exactly_three_valid_components() {
+        assert_eq!(
+            parse_rgb_color("rgb:f/80/8000"),
+            Some(RgbColor {
+                r: 255,
+                g: 128,
+                b: 128,
+            })
+        );
+        for value in [
+            "rgb:",
+            "rgb:12/34",
+            "rgb:12/34/56/",
+            "rgb:12/34/56/78",
+            "rgb:/34/56",
+            "rgb:12//56",
+            "rgb:12/34/gg",
+            "rgb:12345/34/56",
+        ] {
+            assert_eq!(parse_rgb_color(value), None, "{value}");
+        }
+    }
 
     #[test]
     fn parses_st_terminated_rgb_response() {

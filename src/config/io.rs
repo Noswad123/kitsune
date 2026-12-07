@@ -931,6 +931,35 @@ fn upsert_section_raw(content: &str, section: &str, key: &str, value: &str) -> S
 mod tests {
     use super::*;
 
+    #[test]
+    fn managed_bindings_load_and_reload_without_unknown_field_diagnostics() {
+        let loaded = load_live_config_from_str(
+            "[keys]\nconnect_machine = 'alt+c'\nouter_control = 'alt+o'\n",
+        )
+        .unwrap();
+        assert!(loaded.invalid_sections.is_empty());
+        assert!(loaded.diagnostics.is_empty());
+        let (live, diagnostics) = loaded.config.live_keybinds_with_diagnostics().unwrap();
+        assert!(diagnostics.is_empty());
+        assert_eq!(
+            live.keybinds.connect_machine.label().as_deref(),
+            Some("alt+c")
+        );
+        assert_eq!(
+            live.keybinds.outer_control.label().as_deref(),
+            Some("alt+o")
+        );
+        let invalid = load_live_config_from_str("[keys]\nouter_control = 'prefix+x'\n").unwrap();
+        let (live, diagnostics) = invalid.config.live_keybinds_with_diagnostics().unwrap();
+        assert!(diagnostics
+            .iter()
+            .any(|message| message.contains("keys.outer_control")));
+        assert_eq!(
+            live.keybinds.outer_control.label().as_deref(),
+            Some("ctrl+/")
+        );
+    }
+
     struct AnnotationConfigFixture {
         path: PathBuf,
         original: Option<std::ffi::OsString>,

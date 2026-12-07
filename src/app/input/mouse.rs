@@ -1190,7 +1190,9 @@ impl AppState {
                 crate::ui::sidebar::machines::toggle(self, &runtime);
             }
             // KIT-0005 owns remote activation; never fall through to Local.
-            Some(crate::ui::MobileSwitcherTarget::RemoteWorkspace(_)) => {}
+            Some(crate::ui::MobileSwitcherTarget::RemoteWorkspace(intent)) => {
+                self.managed_view.request_focus = Some(intent);
+            }
             Some(crate::ui::MobileSwitcherTarget::NewWorkspace) => {
                 return MobileMouseResult::Action(MouseAction::NewWorkspace);
             }
@@ -1239,7 +1241,7 @@ impl AppState {
         );
     }
 
-    pub(super) fn screen_rect(&self) -> Rect {
+    pub(crate) fn screen_rect(&self) -> Rect {
         let sidebar = self.view.sidebar_rect;
         let terminal = self.view.terminal_area;
         let x = sidebar.x.min(terminal.x);

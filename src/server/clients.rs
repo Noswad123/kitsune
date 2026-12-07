@@ -30,6 +30,7 @@ pub(crate) enum DeferredRender {
 
 /// A connected client tracked by the server.
 pub(crate) struct ClientConnection {
+    pub(crate) presentation: crate::app::managed_view::ClientPresentation,
     /// Whether this connection is the full app client or a direct terminal attach.
     pub(crate) mode: ClientConnectionMode,
     /// App presentation without the remote sidebar or client-local keybindings.
@@ -112,6 +113,7 @@ impl ClientConnection {
         writer: Option<ClientWriter>,
     ) -> Self {
         Self {
+            presentation: Default::default(),
             mode,
             embedded_app: false,
             pending_terminal_attach,

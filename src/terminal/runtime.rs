@@ -388,6 +388,25 @@ impl TerminalRuntime {
         self.0.try_send_bytes(bytes)
     }
 
+    /// Admit one checked batch to the ordinary input FIFO without waiting for capacity.
+    /// Only `Ok(Ok(()))` from the receipt confirms every byte reached the PTY before
+    /// the deadline, not that the child consumed it. Any failure may follow a partial
+    /// write; callers must fail closed rather than retrying the accepted batch.
+    /// Abandoning a partial batch permanently poisons this runtime's PTY input,
+    /// including terminal responses and handoff; recovery requires a fresh PTY/process session.
+    /// Unix input shares a 1 MiB / 1024-entry budget across queued/pending writes
+    /// and responses. Oversized or saturated try-admission returns `Full`.
+    /// Hard write errors, zero writes, or response-budget overflow also poison input.
+    /// Unsupported runtimes return an immediate `Unsupported` receipt error.
+    pub fn try_send_tracked_bytes(
+        &self,
+        bytes: Bytes,
+        deadline: std::time::Instant,
+    ) -> Result<std::sync::mpsc::Receiver<std::io::Result<()>>, mpsc::error::TrySendError<Bytes>>
+    {
+        self.0.try_send_tracked_bytes(bytes, deadline)
+    }
+
     pub async fn send_paste(&self, text: String) -> Result<(), mpsc::error::SendError<Bytes>> {
         self.0.send_paste(text).await
     }
@@ -536,6 +555,29 @@ impl TerminalRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn channel_only_runtime_does_not_claim_checked_pty_completion() {
+        let (runtime, mut input) = TerminalRuntime::test_with_channel(80, 24);
+        let receipt = runtime
+            .try_send_tracked_bytes(
+                Bytes::from_static(b"release"),
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+            )
+            .expect("unsupported receipt");
+        assert_eq!(
+            receipt
+                .try_recv()
+                .expect("receipt")
+                .expect_err("unsupported")
+                .kind(),
+            std::io::ErrorKind::Unsupported
+        );
+        assert!(matches!(
+            input.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
 
     #[tokio::test]
     async fn runtime_generation_is_a_fresh_uuid_independent_of_process_id() {

@@ -123,7 +123,7 @@ pub(crate) fn is_complete_text_bracketed_paste(data: &[u8]) -> bool {
         && std::str::from_utf8(&data[BRACKETED_PASTE_START.len()..end]).is_ok()
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum RawInputEvent {
     Key(TerminalKey),
     Paste(String),
@@ -141,6 +141,12 @@ pub enum RawInputEvent {
     Unsupported,
 }
 
+#[derive(Debug)]
+pub(crate) struct RawInputEnvelope {
+    pub event: RawInputEvent,
+    pub bytes: Option<Vec<u8>>,
+}
+
 #[derive(Default)]
 pub(crate) struct RawInputFramer {
     byte_framer: RawInputByteFramer,
@@ -154,7 +160,14 @@ impl RawInputFramer {
     }
 
     pub(crate) fn push(&mut self, data: &[u8]) -> Vec<RawInputEvent> {
-        Self::events_from_chunks(self.byte_framer.push(data))
+        self.push_preserving(data)
+            .into_iter()
+            .map(|input| input.event)
+            .collect()
+    }
+
+    pub(crate) fn push_preserving(&mut self, data: &[u8]) -> Vec<RawInputEnvelope> {
+        Self::envelopes_from_chunks(self.byte_framer.push(data))
     }
 
     pub(crate) fn host_color_query_sent(&mut self) {
@@ -179,22 +192,35 @@ impl RawInputFramer {
     }
 
     pub(crate) fn flush_timeout(&mut self) -> Vec<RawInputEvent> {
-        Self::events_from_chunks(self.byte_framer.flush_timeout())
+        self.flush_preserving()
+            .into_iter()
+            .map(|input| input.event)
+            .collect()
     }
 
-    fn events_from_chunks(chunks: Vec<Vec<u8>>) -> Vec<RawInputEvent> {
+    pub(crate) fn flush_preserving(&mut self) -> Vec<RawInputEnvelope> {
+        Self::envelopes_from_chunks(self.byte_framer.flush_timeout())
+    }
+
+    fn envelopes_from_chunks(chunks: Vec<Vec<u8>>) -> Vec<RawInputEnvelope> {
         chunks
             .into_iter()
             .filter_map(|chunk| {
                 if chunk.as_slice() == [ESC] {
-                    return Some(RawInputEvent::Key(TerminalKey::new(
-                        crossterm::event::KeyCode::Esc,
-                        KeyModifiers::empty(),
-                    )));
+                    return Some(RawInputEnvelope {
+                        event: RawInputEvent::Key(TerminalKey::new(
+                            crossterm::event::KeyCode::Esc,
+                            KeyModifiers::empty(),
+                        )),
+                        bytes: Some(chunk),
+                    });
                 }
-                extract_one_event(&chunk).map(|(event, _consumed)| {
+                extract_one_event(&chunk).map(|(event, consumed)| {
                     tracing::debug!(raw_bytes = ?chunk, event = ?event, "raw input event parsed");
-                    event
+                    RawInputEnvelope {
+                        event,
+                        bytes: Some(chunk[..consumed].to_vec()),
+                    }
                 })
             })
             .collect()
@@ -532,7 +558,13 @@ fn input_flush_timeout_ms(framer: &RawInputFramer) -> i32 {
     }
 }
 
-pub fn spawn_input_reader() -> mpsc::Receiver<RawInputEvent> {
+pub(crate) fn spawn_input_envelope_reader() -> mpsc::Receiver<RawInputEnvelope> {
+    spawn_reader(|input| input)
+}
+
+fn spawn_reader<T: Send + 'static>(
+    map: impl Fn(RawInputEnvelope) -> T + Send + 'static,
+) -> mpsc::Receiver<T> {
     let (tx, rx) = mpsc::channel(256);
 
     std::thread::spawn(move || {
@@ -542,30 +574,36 @@ pub fn spawn_input_reader() -> mpsc::Receiver<RawInputEvent> {
         let mut framer = RawInputFramer::for_host_input();
         framer.host_color_query_sent();
         framer.enable_host_color_scheme_change_tracking();
-        let mut pending_palette = Vec::new();
+        let mut pending_palette = PendingPalette::default();
 
         loop {
             match reader.read(&mut scratch) {
                 Ok(0) => break,
                 Ok(n) => {
-                    send_raw_input_events(framer.push(&scratch[..n]), &tx, &mut pending_palette);
+                    send_input_envelopes(
+                        framer.push_preserving(&scratch[..n]),
+                        &tx,
+                        &mut pending_palette,
+                        &map,
+                    );
 
                     if stdin_read_ready(&reader, input_flush_timeout_ms(&framer)) == Some(false) {
                         let had_pending = framer.has_pending_input();
-                        let events = framer.flush_timeout();
+                        let events = framer.flush_preserving();
                         let held_escape = had_pending && events.is_empty();
-                        send_raw_input_events(events, &tx, &mut pending_palette);
-                        flush_host_palette_events(&tx, &mut pending_palette);
+                        send_input_envelopes(events, &tx, &mut pending_palette, &map);
+                        flush_palette_envelope(&tx, &mut pending_palette, &map);
                         if held_escape
                             && stdin_read_ready(&reader, RAW_INPUT_IDLE_FLUSH_TIMEOUT_MS)
                                 == Some(false)
                         {
-                            send_raw_input_events(
-                                framer.flush_timeout(),
+                            send_input_envelopes(
+                                framer.flush_preserving(),
                                 &tx,
                                 &mut pending_palette,
+                                &map,
                             );
-                            flush_host_palette_events(&tx, &mut pending_palette);
+                            flush_palette_envelope(&tx, &mut pending_palette, &map);
                         }
                     }
                 }
@@ -577,39 +615,53 @@ pub fn spawn_input_reader() -> mpsc::Receiver<RawInputEvent> {
     rx
 }
 
-fn send_raw_input_events(
-    events: Vec<RawInputEvent>,
-    tx: &mpsc::Sender<RawInputEvent>,
-    pending_palette: &mut Vec<(u8, RgbColor)>,
+#[derive(Default)]
+struct PendingPalette {
+    colors: Vec<(u8, RgbColor)>,
+    bytes: Vec<u8>,
+}
+
+fn send_input_envelopes<T>(
+    events: Vec<RawInputEnvelope>,
+    tx: &mpsc::Sender<T>,
+    pending: &mut PendingPalette,
+    map: &impl Fn(RawInputEnvelope) -> T,
 ) {
-    for event in events {
-        match event {
+    for input in events {
+        match input.event {
             RawInputEvent::HostPaletteColors { colors } => {
-                pending_palette.extend(colors);
-                if pending_palette.len() == 256 {
-                    flush_host_palette_events(tx, pending_palette);
+                pending.colors.extend(colors);
+                if let Some(bytes) = input.bytes {
+                    pending.bytes.extend(bytes);
+                }
+                if pending.colors.len() == 256 {
+                    flush_palette_envelope(tx, pending, map);
                 }
             }
-            event @ RawInputEvent::HostDefaultColor { .. } => {
-                let _ = tx.blocking_send(event);
+            RawInputEvent::HostDefaultColor { .. } => {
+                let _ = tx.blocking_send(map(input));
             }
-            event => {
-                flush_host_palette_events(tx, pending_palette);
-                let _ = tx.blocking_send(event);
+            _ => {
+                flush_palette_envelope(tx, pending, map);
+                let _ = tx.blocking_send(map(input));
             }
         }
     }
 }
 
-fn flush_host_palette_events(
-    tx: &mpsc::Sender<RawInputEvent>,
-    pending_palette: &mut Vec<(u8, RgbColor)>,
+fn flush_palette_envelope<T>(
+    tx: &mpsc::Sender<T>,
+    pending: &mut PendingPalette,
+    map: &impl Fn(RawInputEnvelope) -> T,
 ) {
-    if pending_palette.is_empty() {
-        return;
+    if !pending.colors.is_empty() {
+        // Coalescing preserves host report order and only their consumed bytes.
+        let event = RawInputEvent::HostPaletteColors {
+            colors: std::mem::take(&mut pending.colors),
+        };
+        let bytes = Some(std::mem::take(&mut pending.bytes));
+        let _ = tx.blocking_send(map(RawInputEnvelope { event, bytes }));
     }
-    let colors = std::mem::take(pending_palette);
-    let _ = tx.blocking_send(RawInputEvent::HostPaletteColors { colors });
 }
 
 #[cfg(test)]
@@ -1102,6 +1154,106 @@ fn parse_mouse_cb(cb: u8) -> Option<(MouseEventKind, KeyModifiers)> {
 mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEventKind};
+
+    #[test]
+    fn preserving_reader_batches_only_consumed_host_palette_bytes() {
+        let first = b"\x1b]4;7;rgb:1111/2222/3333\x1b\\";
+        let second = b"\x1b]4;8;rgb:4444/5555/6666\x1b\\";
+        let data = [first.as_slice(), second.as_slice(), b"x"].concat();
+        let mut framer = RawInputFramer::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut pending = PendingPalette::default();
+        send_input_envelopes(framer.push_preserving(&data), &tx, &mut pending, &|input| {
+            input
+        });
+        let palette = rx.try_recv().unwrap();
+        assert!(
+            matches!(palette.event, RawInputEvent::HostPaletteColors { colors } if colors.len() == 2)
+        );
+        assert_eq!(
+            palette.bytes.unwrap(),
+            [first.as_slice(), second.as_slice()].concat()
+        );
+        let key = rx.try_recv().unwrap();
+        assert_eq!(key.bytes.as_deref(), Some(b"x".as_slice()));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn preserving_framer_keeps_exact_event_bytes_at_every_fragment_boundary() {
+        let records: &[&[u8]] = &[
+            b"a",
+            b"\x1f",
+            b"\x1b[A",
+            b"\x1b[47;5:1u",
+            b"\x1b[47;5:2u",
+            b"\x1b[47;5:3u",
+            b"\x1b[45:95;6:1u",
+            b"\xc3\xa9",
+            b"\x1b[200~\x1f\x1b[47;5u\r\ntext\x1b[201~",
+            b"\x1b[I",
+            b"\x1b[<0;20;10M",
+            b"\x1b]10;rgb:cccc/dddd/eeee\x1b\\",
+            b"\x1b]4;7;rgb:1111/2222/3333\x1b\\",
+            b"\x1b[?997;1n",
+        ];
+        let data = records.concat();
+        for boundary in 0..=data.len() {
+            let mut framer = RawInputFramer::default();
+            let mut envelopes = framer.push_preserving(&data[..boundary]);
+            envelopes.extend(framer.push_preserving(&data[boundary..]));
+            envelopes.extend(framer.flush_preserving());
+            let bytes: Vec<_> = envelopes
+                .iter()
+                .map(|input| input.bytes.as_deref().expect("raw provenance"))
+                .collect();
+            assert_eq!(bytes, records, "split at {boundary}");
+            let semantic = parse_raw_input_bytes_sync(&data);
+            assert_eq!(
+                format!("{semantic:?}"),
+                format!(
+                    "{:?}",
+                    envelopes
+                        .into_iter()
+                        .map(|input| input.event)
+                        .collect::<Vec<_>>()
+                )
+            );
+        }
+        let mut framer = RawInputFramer::default();
+        let envelopes: Vec<_> = data
+            .iter()
+            .flat_map(|byte| framer.push_preserving(&[*byte]))
+            .collect();
+        assert_eq!(
+            envelopes
+                .into_iter()
+                .map(|input| input.bytes.expect("provenance"))
+                .collect::<Vec<_>>(),
+            records
+        );
+    }
+
+    #[test]
+    fn preserving_idle_escape_and_paste_are_not_reencoded() {
+        let mut framer = RawInputFramer::default();
+        assert!(framer.push_preserving(b"\x1b").is_empty());
+        let escaped = framer.flush_preserving();
+        assert_eq!(escaped.len(), 1);
+        assert_eq!(escaped[0].bytes.as_deref(), Some(b"\x1b".as_slice()));
+        assert!(matches!(&escaped[0].event, RawInputEvent::Key(key) if key.code == KeyCode::Esc));
+        let paste = b"\x1b[200~\x1f\x1b[47;5u\x1b[201~";
+        for boundary in 0..paste.len() {
+            let mut framer = RawInputFramer::default();
+            assert!(framer.push_preserving(&paste[..boundary]).is_empty());
+            let result = framer.push_preserving(&paste[boundary..]);
+            assert_eq!(result.len(), 1);
+            assert!(
+                matches!(&result[0].event, RawInputEvent::Paste(text) if text.as_bytes() == b"\x1f\x1b[47;5u")
+            );
+            assert_eq!(result[0].bytes.as_deref(), Some(paste.as_slice()));
+        }
+    }
 
     fn assert_raw_key(event: RawInputEvent, code: KeyCode, modifiers: KeyModifiers) {
         let RawInputEvent::Key(key) = event else {

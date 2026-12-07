@@ -1,5 +1,6 @@
 use crate::api::schema::{
-    AttachmentOpenParams, AttachmentReadParams, AttachmentResizeParams, AttachmentTarget,
+    AttachmentConnectParams, AttachmentFocusParams, AttachmentOpenParams, AttachmentOperationRef,
+    AttachmentPasteParams, AttachmentReadParams, AttachmentResizeParams, AttachmentTarget,
     AttachmentWriteParams, EmptyParams, Method, Request,
 };
 
@@ -37,6 +38,29 @@ pub(super) fn run(args: &[String]) -> std::io::Result<i32> {
         generation: generation(),
     };
     let method = match operation {
+        "connect" => Method::AttachmentConnect(AttachmentConnectParams {
+            target: text("target"),
+            session: text("remote-session"),
+            binary: text("binary"),
+            cols: dimension("cols"),
+            rows: dimension("rows"),
+        }),
+        "inventory" => Method::AttachmentInventory(target()),
+        "refresh" => Method::AttachmentRefresh(target()),
+        "focus" => Method::AttachmentFocus(AttachmentFocusParams {
+            target: target(),
+            expected_incarnation: text("expected-incarnation"),
+            workspace_id: text("workspace-id"),
+        }),
+        "focus-status" => Method::AttachmentFocusStatus(AttachmentOperationRef {
+            target: target(),
+            operation_id: text("operation-id"),
+        }),
+        "paste" => Method::AttachmentPaste(AttachmentPasteParams {
+            target: target(),
+            text: text("text"),
+        }),
+        "release-input" => Method::AttachmentReleaseInput(target()),
         "open" => Method::AttachmentOpen(AttachmentOpenParams {
             target: text("target"),
             session: text("remote-session"),

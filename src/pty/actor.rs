@@ -56,6 +56,20 @@ mod windows {
     }
 
     impl PtyIoActorHandle {
+        pub(crate) fn try_write_tracked_input(
+            &self,
+            _bytes: Bytes,
+            _deadline: std::time::Instant,
+        ) -> Result<std_mpsc::Receiver<std::io::Result<()>>, mpsc::error::TrySendError<Bytes>>
+        {
+            let (reply, receipt) = std_mpsc::channel();
+            let _ = reply.send(Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "checked PTY writes are not supported on this platform",
+            )));
+            Ok(receipt)
+        }
+
         pub(crate) async fn write_user_input(
             &self,
             bytes: Bytes,

@@ -9,6 +9,7 @@ mod dialogs;
 pub(crate) mod integration_inspector;
 mod integration_visual;
 mod keybind_help;
+mod managed;
 mod menus;
 mod mobile;
 mod navigator;
@@ -234,6 +235,10 @@ fn compute_view_internal(
     resize_panes: bool,
     cell_size: crate::kitty_graphics::HostCellSize,
 ) {
+    if app.managed_active() {
+        managed::compute(app, area);
+        return;
+    }
     if !app.embedded_app && is_mobile_width(area, app.mobile_width_threshold) {
         app.sidebar_sections = Default::default();
         compute_mobile_view(app, terminal_runtimes, area, resize_panes, cell_size);
@@ -427,31 +432,35 @@ pub fn render_with_runtime_registry(
     let tab_bar_area = app.view.tab_bar_rect;
     let terminal_area = app.view.terminal_area;
 
-    if app.view.layout == ViewLayout::Mobile {
-        render_mobile_header(app, terminal_runtimes, frame, app.view.mobile_header_rect);
-    } else if sidebar_area.width > 0 {
-        if app.sidebar_collapsed {
-            render_sidebar_collapsed(app, frame, sidebar_area);
-        } else {
-            render_sidebar(app, terminal_runtimes, frame, sidebar_area);
-        }
-    }
-    if app.view.layout != ViewLayout::Mobile {
-        render_tab_bar(app, frame, tab_bar_area);
-    }
-    if app
-        .active
-        .and_then(|ws_idx| app.workspaces.get(ws_idx))
-        .is_some()
-    {
-        render_tab_surface(app, terminal_runtimes, app.view.tab_surface(), frame);
+    if app.managed_active() {
+        managed::render(app, frame);
     } else {
-        render_empty(app, frame, terminal_area);
-    }
+        if app.view.layout == ViewLayout::Mobile {
+            render_mobile_header(app, terminal_runtimes, frame, app.view.mobile_header_rect);
+        } else if sidebar_area.width > 0 {
+            if app.sidebar_collapsed {
+                render_sidebar_collapsed(app, frame, sidebar_area);
+            } else {
+                render_sidebar(app, terminal_runtimes, frame, sidebar_area);
+            }
+        }
+        if app.view.layout != ViewLayout::Mobile {
+            render_tab_bar(app, frame, tab_bar_area);
+        }
+        if app
+            .active
+            .and_then(|ws_idx| app.workspaces.get(ws_idx))
+            .is_some()
+        {
+            render_tab_surface(app, terminal_runtimes, app.view.tab_surface(), frame);
+        } else {
+            render_empty(app, frame, terminal_area);
+        }
 
-    // Ambient notifications sit above panes, but below interactive overlays.
-    render_notifications(app, frame, terminal_area);
-    render_popup_pane(app, terminal_runtimes, frame, terminal_area);
+        // Ambient notifications sit above panes, but below interactive overlays.
+        render_notifications(app, frame, terminal_area);
+        render_popup_pane(app, terminal_runtimes, frame, terminal_area);
+    }
 
     match app.mode {
         Mode::Onboarding => render_onboarding_overlay(app, frame, frame.area()),
@@ -485,6 +494,7 @@ pub fn render_with_runtime_registry(
         Mode::IntegrationInspector => integration_inspector::render(app, frame),
         Mode::Terminal => {}
     }
+    managed::render_connect(app, frame);
 }
 
 fn render_notifications(app: &AppState, frame: &mut Frame, terminal_area: Rect) {

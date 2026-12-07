@@ -51,6 +51,18 @@ pub(crate) enum ActionContext {
 }
 
 impl App {
+    pub(crate) fn handle_managed_outer_key(&mut self, key: TerminalKey) {
+        let action = non_indexed_action_for_key(&self.state, key, BindingDispatch::Direct)
+            .or_else(|| non_indexed_action_for_key(&self.state, key, BindingDispatch::Prefix))
+            .or_else(|| indexed_navigation_action(&self.state, key, BindingDispatch::Direct))
+            .or_else(|| indexed_navigation_action(&self.state, key, BindingDispatch::Prefix));
+        if let Some(action) = action {
+            self.execute_tui_navigate_action(action, ActionContext::Direct);
+        } else if key.code == KeyCode::Char('?') {
+            self.state.mode = Mode::KeybindHelp;
+        }
+    }
+
     fn cancel_copy_mode_if_active(&mut self) {
         if self.state.copy_mode.is_some() {
             self.state.cancel_copy_mode(&self.terminal_runtimes);
@@ -509,13 +521,40 @@ impl App {
         true
     }
 
-    pub(super) fn execute_tui_navigate_action(
+    pub(crate) fn execute_tui_navigate_action(
         &mut self,
         action: NavigateAction,
         context: ActionContext,
     ) {
         let previous_mode = self.state.mode;
+        if self.state.managed_active()
+            && !matches!(
+                action,
+                NavigateAction::ConnectMachine
+                    | NavigateAction::SwitchWorkspace(_)
+                    | NavigateAction::PreviousWorkspace
+                    | NavigateAction::NextWorkspace
+                    | NavigateAction::Help
+                    | NavigateAction::ToggleSidebar
+                    | NavigateAction::ReloadConfig
+                    | NavigateAction::Detach
+            )
+        {
+            return;
+        }
+        if matches!(
+            action,
+            NavigateAction::SwitchWorkspace(_)
+                | NavigateAction::PreviousWorkspace
+                | NavigateAction::NextWorkspace
+        ) {
+            self.select_content(
+                self.state.managed_view.source,
+                crate::app::managed_view::SelectedContent::Native,
+            );
+        }
         match action {
+            NavigateAction::ConnectMachine => self.state.open_connect_dialog(),
             NavigateAction::NewWorkspace => {
                 self.begin_tui_workspace_create("tui.key.workspace.create");
             }
@@ -1794,6 +1833,7 @@ pub(crate) fn handle_navigate_key(state: &mut AppState, key: KeyEvent) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NavigateAction {
+    ConnectMachine,
     NewWorkspace,
     NewWorktree,
     OpenWorktree,
@@ -1930,6 +1970,7 @@ fn non_indexed_action_for_key(
 ) -> Option<NavigateAction> {
     let kb = &state.keybinds;
     for (bindings, action) in [
+        (&kb.connect_machine, NavigateAction::ConnectMachine),
         (&kb.help, NavigateAction::Help),
         (&kb.settings, NavigateAction::Settings),
         (&kb.workspace_picker, NavigateAction::WorkspacePicker),
@@ -2044,6 +2085,7 @@ pub(super) fn execute_navigate_action_in_context(
 ) {
     let previous_mode = state.mode;
     match action {
+        NavigateAction::ConnectMachine => state.open_connect_dialog(),
         NavigateAction::NewWorkspace => {
             state.request_new_workspace = true;
             leave_navigate_mode(state);

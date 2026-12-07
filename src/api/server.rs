@@ -329,6 +329,13 @@ fn handle_request(
 fn api_method_name(method: &Method) -> &'static str {
     match method {
         Method::AttachmentOpen(_) => "attachment.open",
+        Method::AttachmentConnect(_) => "attachment.connect",
+        Method::AttachmentInventory(_) => "attachment.inventory",
+        Method::AttachmentRefresh(_) => "attachment.refresh",
+        Method::AttachmentFocus(_) => "attachment.focus",
+        Method::AttachmentFocusStatus(_) => "attachment.focus_status",
+        Method::AttachmentPaste(_) => "attachment.paste",
+        Method::AttachmentReleaseInput(_) => "attachment.release_input",
         Method::AttachmentList(_) => "attachment.list",
         Method::AttachmentInspect(_) => "attachment.inspect",
         Method::AttachmentRead(_) => "attachment.read",
@@ -1505,6 +1512,25 @@ mod attachment_request_tests {
     fn neutral_attachment_catalog_and_bootstrap_classifications() {
         let common = serde_json::json!({"attachment_id":"opaque", "generation":7});
         for (name, params) in [
+            (
+                "attachment.connect",
+                serde_json::json!({"target":"fixture", "session":"remote", "cols":80, "rows":24}),
+            ),
+            ("attachment.inventory", common.clone()),
+            ("attachment.refresh", common.clone()),
+            (
+                "attachment.focus",
+                serde_json::json!({"target":common, "expected_incarnation":"owner", "workspace_id":"exact"}),
+            ),
+            (
+                "attachment.focus_status",
+                serde_json::json!({"target":common, "operation_id":"op"}),
+            ),
+            (
+                "attachment.paste",
+                serde_json::json!({"target":common, "text":"ctrl+/"}),
+            ),
+            ("attachment.release_input", common.clone()),
             (
                 "attachment.open",
                 serde_json::json!({"target":"fixture", "session":"remote", "expected_incarnation":"owner", "cols":80, "rows":24}),

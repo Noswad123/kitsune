@@ -133,6 +133,8 @@ pub(crate) fn app_from_state(state: AppState) -> App {
         render_notify.clone(),
     );
     App {
+        managed_input: Default::default(),
+        managed_terminals: Vec::new(),
         attachments,
         state,
         terminal_runtimes: crate::terminal::TerminalRuntimeRegistry::new(),
@@ -173,6 +175,7 @@ pub(crate) fn app_from_state(state: AppState) -> App {
         persist_pane_history: false,
         last_render_at: None,
         pressed_terminal_keys: Default::default(),
+        terminal_input_obligations: Default::default(),
         suppressed_repeat_keys: Default::default(),
         render_notify,
         render_dirty,

@@ -308,6 +308,8 @@ pub struct NavigateKeybinds {
 /// Parsed keybinds for Kitsune actions.
 #[derive(Debug, Clone)]
 pub struct Keybinds {
+    pub connect_machine: ActionKeybinds,
+    pub outer_control: ActionKeybinds,
     pub navigate: NavigateKeybinds,
     pub help: ActionKeybinds,
     pub settings: ActionKeybinds,
@@ -465,6 +467,8 @@ impl Config {
         }
 
         let mut keybinds = Keybinds {
+            connect_machine: empty_action!(),
+            outer_control: parse_outer_control(&self.keys.outer_control, &mut diagnostics),
             navigate: NavigateKeybinds {
                 workspace_up: empty_action!(),
                 workspace_down: empty_action!(),
@@ -598,6 +602,7 @@ impl Config {
             apply_navigate!(keybinds.navigate.pane_up, navigate_pane_up, source);
             apply_navigate!(keybinds.navigate.pane_right, navigate_pane_right, source);
             apply_action!(keybinds.help, help, source);
+            apply_action!(keybinds.connect_machine, connect_machine, source);
             apply_action!(keybinds.settings, settings, source);
             apply_action!(keybinds.new_workspace, new_workspace, source);
             apply_action!(keybinds.new_worktree, new_worktree, source);
@@ -702,6 +707,56 @@ impl Config {
         }
 
         (prefix_diag, prefix, diagnostics, keybinds)
+    }
+}
+
+fn parse_outer_control(config: &BindingConfig, diagnostics: &mut Vec<String>) -> ActionKeybinds {
+    let values = config.values();
+    if values.len() == 1 {
+        if let Some(ParsedBinding::Single(binding)) = parse_binding_string(values[0].trim()) {
+            let (_, modifiers) = binding.trigger.combo();
+            if binding.trigger.is_direct()
+                && modifiers.intersects(
+                    KeyModifiers::CONTROL
+                        | KeyModifiers::ALT
+                        | KeyModifiers::SUPER
+                        | KeyModifiers::HYPER
+                        | KeyModifiers::META,
+                )
+            {
+                return ActionKeybinds {
+                    bindings: vec![binding],
+                };
+            }
+        }
+    }
+    let diagnostic = "keys.outer_control requires one direct modified chord (no prefix, range, or plain text); using ctrl+/".to_string();
+    warn!(message = %diagnostic, "config diagnostic");
+    diagnostics.push(diagnostic);
+    ActionKeybinds {
+        bindings: vec![ResolvedBinding {
+            trigger: BindingTrigger::Direct((KeyCode::Char('/'), KeyModifiers::CONTROL)),
+            label: "ctrl+/".into(),
+        }],
+    }
+}
+
+impl Keybinds {
+    pub(crate) fn is_outer_control(&self, key: TerminalKey, bytes: Option<&[u8]>) -> bool {
+        self.outer_control.bindings.iter().any(|binding| {
+            let (code, modifiers) = binding.trigger.combo();
+            if modifiers == KeyModifiers::CONTROL && matches!(code, KeyCode::Char('/' | '_')) {
+                // Only legacy 0x1f aliases Ctrl+Minus; enhanced Ctrl+Minus is
+                // distinct. Keep this ambiguity out of Native normalization.
+                return key.modifiers == KeyModifiers::CONTROL
+                    && (matches!(key.code, KeyCode::Char('/' | '_'))
+                        || key.code == KeyCode::Char('-') && bytes == Some(b"\x1f".as_slice()))
+                    || key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+                        && (matches!(key.code, KeyCode::Char('_' | '-'))
+                            || key.shifted_codepoint == Some('_' as u32));
+            }
+            binding.matches_terminal_key(key)
+        })
     }
 }
 
@@ -1478,6 +1533,188 @@ fn is_unmodified_printable(combo: KeyCombo) -> bool {
 mod tests {
     use super::*;
     use crate::{config::Config, input::TerminalKey};
+
+    #[test]
+    fn managed_defaults_and_aliases_are_not_native_normalization() {
+        let keybinds = Config::default().keybinds();
+        assert_eq!(
+            keybinds.connect_machine.label().as_deref(),
+            Some("prefix+shift+c")
+        );
+        for bytes in [
+            b"\x1f".as_slice(),
+            b"\x1b[47;5u",
+            b"\x1b[95;5u",
+            b"\x1b[45:95;6u",
+        ] {
+            let events = crate::raw_input::parse_raw_input_bytes_sync(bytes);
+            let crate::raw_input::RawInputEvent::Key(key) = events[0] else {
+                panic!("key expected");
+            };
+            assert!(keybinds.is_outer_control(key, Some(bytes)), "{bytes:?}");
+        }
+        let undo = TerminalKey::new(KeyCode::Char('_'), KeyModifiers::CONTROL);
+        assert!(!terminal_key_matches_combo(
+            undo,
+            (KeyCode::Char('/'), KeyModifiers::CONTROL)
+        ));
+        let events = crate::raw_input::parse_raw_input_bytes_sync(b"\x1f");
+        let crate::raw_input::RawInputEvent::Key(legacy) = events[0] else {
+            panic!("key expected");
+        };
+        assert_eq!(legacy.code, KeyCode::Char('-'));
+        assert_eq!(legacy.modifiers, KeyModifiers::CONTROL);
+        for symbol in ['/', '_'] {
+            assert!(!terminal_key_matches_combo(
+                legacy,
+                (KeyCode::Char(symbol), KeyModifiers::CONTROL)
+            ));
+        }
+        assert!(!keybinds.is_outer_control(
+            TerminalKey::new(KeyCode::Char('/'), KeyModifiers::empty()),
+            None
+        ));
+    }
+
+    #[test]
+    fn configured_outer_control_aliases_accept_legacy_and_enhanced_keys() {
+        for chord in ["ctrl+/", "ctrl+_"] {
+            let config: Config =
+                toml::from_str(&format!("[keys]\nouter_control = '{chord}'\n")).unwrap();
+            let keybinds = config.keybinds();
+            for bytes in [
+                b"\x1f".as_slice(),
+                b"\x1b[47;5u",
+                b"\x1b[95;5u",
+                b"\x1b[45:95;6u",
+            ] {
+                let events = crate::raw_input::parse_raw_input_bytes_sync(bytes);
+                let crate::raw_input::RawInputEvent::Key(key) = events[0] else {
+                    panic!("key expected");
+                };
+                assert!(
+                    keybinds.is_outer_control(key, Some(bytes)),
+                    "{chord}: {bytes:?}"
+                );
+            }
+            for symbol in ['/', '_'] {
+                assert!(keybinds.is_outer_control(
+                    TerminalKey::new(KeyCode::Char(symbol), KeyModifiers::CONTROL),
+                    None,
+                ));
+            }
+            assert!(!keybinds.is_outer_control(
+                TerminalKey::new(KeyCode::Char('-'), KeyModifiers::CONTROL),
+                None,
+            ));
+            for modifiers in [
+                KeyModifiers::empty(),
+                KeyModifiers::ALT,
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ] {
+                for symbol in ['/', '_', '-'] {
+                    assert!(!keybinds.is_outer_control(
+                        TerminalKey::new(KeyCode::Char(symbol), modifiers),
+                        None
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enhanced_ctrl_minus_is_not_reserved_and_retains_exact_forwarding_bytes() {
+        for chord in ["ctrl+/", "ctrl+_"] {
+            let config: Config =
+                toml::from_str(&format!("[keys]\nouter_control = '{chord}'\n")).unwrap();
+            let keybinds = config.keybinds();
+            for bytes in [
+                b"\x1b[45;5u".as_slice(),
+                b"\x1b[45;5:1u",
+                b"\x1b[45;5:2u",
+                b"\x1b[45;5:3u",
+            ] {
+                let mut framer = crate::raw_input::RawInputFramer::default();
+                let inputs = framer.push_preserving(bytes);
+                assert_eq!(inputs.len(), 1);
+                let input = &inputs[0];
+                let crate::raw_input::RawInputEvent::Key(key) = input.event else {
+                    panic!("key expected");
+                };
+                assert_eq!(key.code, KeyCode::Char('-'));
+                assert_eq!(key.modifiers, KeyModifiers::CONTROL);
+                assert_eq!(input.bytes.as_deref(), Some(bytes));
+                assert!(!keybinds.is_outer_control(key, input.bytes.as_deref()));
+                assert!(!keybinds.is_outer_control(key, Some(b"\x1fx")));
+            }
+        }
+    }
+
+    #[test]
+    fn configured_outer_chord_does_not_reserve_legacy_undo() {
+        let config: Config = toml::from_str("[keys]\nouter_control = 'alt+o'\n").unwrap();
+        let keybinds = config.keybinds();
+        assert!(keybinds.is_outer_control(
+            TerminalKey::new(KeyCode::Char('o'), KeyModifiers::ALT),
+            None
+        ));
+        assert!(!keybinds.is_outer_control(
+            TerminalKey::new(KeyCode::Char('_'), KeyModifiers::CONTROL),
+            None
+        ));
+        let events = crate::raw_input::parse_raw_input_bytes_sync(b"\x1f");
+        let crate::raw_input::RawInputEvent::Key(legacy) = events[0] else {
+            panic!("key expected");
+        };
+        assert!(!keybinds.is_outer_control(legacy, Some(b"\x1f")));
+        assert!(config.collect_diagnostics().is_empty());
+    }
+
+    #[test]
+    fn invalid_outer_control_falls_back_with_live_diagnostic() {
+        for value in [
+            "'prefix+x'",
+            "'x'",
+            "'shift+x'",
+            "'ctrl+1..9'",
+            "''",
+            "['ctrl+o', 'alt+o']",
+        ] {
+            let config: Config =
+                toml::from_str(&format!("[keys]\nouter_control = {value}\n")).unwrap();
+            let (live, diagnostics) = config.live_keybinds_with_diagnostics().unwrap();
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|message| message.contains("keys.outer_control")),
+                "{value}"
+            );
+            assert!(live.keybinds.is_outer_control(
+                TerminalKey::new(KeyCode::Char('/'), KeyModifiers::CONTROL),
+                None
+            ));
+        }
+    }
+
+    #[test]
+    fn managed_bindings_round_trip_in_local_profile() {
+        let config: Config =
+            toml::from_str("[keys]\nconnect_machine = 'alt+c'\nouter_control = 'alt+o'\n").unwrap();
+        let profile = config.local_keybindings_profile_toml().unwrap();
+        let restored: Config = toml::from_str(&profile).unwrap();
+        assert_eq!(
+            restored.keybinds().connect_machine,
+            config.keybinds().connect_machine
+        );
+        assert_eq!(
+            restored.keybinds().outer_control,
+            config.keybinds().outer_control
+        );
+        let defaults = Config::default();
+        let profile = defaults.local_keybindings_profile_toml().unwrap();
+        assert!(profile.contains("outer_control = \"ctrl+/\""));
+        assert!(profile.contains("connect_machine = \"prefix+shift+c\""));
+    }
 
     fn binding_triggers(bindings: &ActionKeybinds) -> Vec<BindingTrigger> {
         bindings

@@ -219,9 +219,17 @@ fn test_lock() -> MutexGuard<'static, ()> {
 
 fn unique_test_dir() -> PathBuf {
     // Keep named-session handoff sockets within SUN_LEN under disk-backed TMPDIR.
+    // Reserve atomically instead of spending the socket path budget on a PID.
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("h{:x}-{n:x}", std::process::id()))
+    loop {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("h{n:x}"));
+        match fs::create_dir(&path) {
+            Ok(()) => return path,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("reserve handoff fixture {}: {error}", path.display()),
+        }
+    }
 }
 
 fn spawn_server(config_home: &Path, runtime_dir: &Path, api_socket: &Path) -> SpawnedKitsune {

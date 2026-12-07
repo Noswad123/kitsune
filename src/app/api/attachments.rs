@@ -6,6 +6,28 @@ impl App {
     pub(super) fn handle_attachment_request(&mut self, id: String, method: Method) -> String {
         self.attachments.poll();
         let result = match method {
+            Method::AttachmentConnect(params) => self
+                .attachments
+                .connect(params)
+                .map(|attachment| ResponseResult::AttachmentInfo { attachment }),
+            Method::AttachmentInventory(target) => self
+                .attachments
+                .inventory(&target)
+                .map(|inventory| ResponseResult::AttachmentInventory { inventory }),
+            Method::AttachmentRefresh(target) => self
+                .attachments
+                .refresh(&target)
+                .map(|inventory| ResponseResult::AttachmentInventory { inventory }),
+            Method::AttachmentFocus(params) => self
+                .attachments
+                .focus(params)
+                .map(|operation| ResponseResult::AttachmentFocusOperation { operation }),
+            Method::AttachmentFocusStatus(operation) => self
+                .attachments
+                .focus_status(&operation)
+                .map(|status| ResponseResult::AttachmentFocusStatus { status }),
+            Method::AttachmentPaste(params) => self.attachments.paste(&params.target, &params.text),
+            Method::AttachmentReleaseInput(target) => self.attachments.release_input(&target),
             Method::AttachmentOpen(params) => self
                 .attachments
                 .open(params)

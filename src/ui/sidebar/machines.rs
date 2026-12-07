@@ -9,6 +9,7 @@ use crate::detect::AgentState;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum RuntimeId {
     Local,
+    Pending(PendingAttachmentTarget),
     // KIT-0003 exercises this identity contract with fixtures; KIT-0004 supplies live inventories.
     #[cfg_attr(not(test), allow(dead_code))]
     Remote {
@@ -16,6 +17,12 @@ pub(crate) enum RuntimeId {
         session: String,
         incarnation: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PendingAttachmentTarget {
+    pub attachment_id: String,
+    pub generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -34,6 +41,8 @@ pub(crate) struct WorkspaceIntent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ConnectionStatus {
     Ready,
+    Opening,
+    Unavailable(String),
     // KIT-0003 fixtures cover disconnection presentation until KIT-0004 supplies live inventories.
     #[cfg_attr(not(test), allow(dead_code))]
     Disconnected,
@@ -268,8 +277,8 @@ pub(crate) fn local_inventory(app: &AppState, mobile: bool) -> MachineInventory 
                 tokens: ws.metadata_tokens.values(),
                 indented: *indented,
                 parent_group,
-                active: app.active == Some(*ws_idx),
-                selected: app.selected == *ws_idx,
+                active: !app.managed_active() && app.active == Some(*ws_idx),
+                selected: !app.managed_active() && app.selected == *ws_idx,
             })
         })
         .collect();
@@ -278,7 +287,7 @@ pub(crate) fn local_inventory(app: &AppState, mobile: bool) -> MachineInventory 
         generation: 0,
         label: "Local".into(),
         status: ConnectionStatus::Ready,
-        active: app.active.is_some(),
+        active: !app.managed_active() && app.active.is_some(),
         workspaces,
     }
 }
@@ -318,7 +327,14 @@ pub(crate) fn project<'a>(
             kind: RowKind::Header {
                 runtime: machine.runtime.clone(),
                 generation: machine.generation,
-                label: machine.label.clone(),
+                label: match &machine.status {
+                    ConnectionStatus::Opening => format!("{} (connecting)", machine.label),
+                    ConnectionStatus::Disconnected => {
+                        format!("{} (disconnected)", machine.label)
+                    }
+                    ConnectionStatus::Unavailable(_) => format!("{} (unavailable)", machine.label),
+                    _ => machine.label.clone(),
+                },
                 folded,
                 active: machine.active,
             },
@@ -329,6 +345,10 @@ pub(crate) fn project<'a>(
             continue;
         }
         let message = match &machine.status {
+            ConnectionStatus::Opening => Some("connecting".to_owned()),
+            ConnectionStatus::Unavailable(reason) => {
+                Some(format!("{reason}; right-click header to reconnect"))
+            }
             ConnectionStatus::Disconnected => Some("disconnected".to_owned()),
             ConnectionStatus::Unsupported(reason) => Some(format!("unsupported: {reason}")),
             ConnectionStatus::Ready if machine.workspaces.is_empty() => {

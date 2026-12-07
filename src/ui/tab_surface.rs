@@ -398,8 +398,24 @@ mod tests {
         assert!(rows[8].contains("+ new tab"));
         assert!(rows[11].contains("menu"));
         assert!(!rows.iter().any(|row| row.contains("spaces")));
+        assert_eq!(rows[15].trim(), "connect machine");
+        assert_eq!(rows[16].trim(), "detach");
+
+        // Reverse only the new menu row, preserving the old whole-frame characterization.
+        // This verifies the exact delta instead of accepting an opaque replacement hash.
+        let mut legacy = frame.clone();
+        legacy.cells[15 * 44..16 * 44].clone_from_slice(&frame.cells[16 * 44..17 * 44]);
+        legacy.cells[16 * 44..17 * 44].clone_from_slice(&frame.cells[17 * 44..18 * 44]);
+        let mut connect = frame.cells[14 * 44..15 * 44].to_vec();
+        for (cell, symbol) in connect
+            .iter_mut()
+            .zip(format!("   {:<41}", "connect machine").chars())
+        {
+            cell.symbol = symbol.to_string();
+        }
+        assert_eq!(&frame.cells[15 * 44..16 * 44], connect.as_slice());
         assert_eq!(
-            frame_digest(&frame),
+            frame_digest(&legacy),
             "5918c1ee1088c3ea9ccd0c4f767d93cfb154510a81aa95ee04dd6d3ad0e01cc4"
         );
     }

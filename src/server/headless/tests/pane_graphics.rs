@@ -130,6 +130,92 @@ async fn focus_repaint_preserves_uploaded_graphics() {
     assert!(focused.graphics.is_empty());
 }
 
+#[test]
+fn full_render_graphics_are_client_local_across_managed_native_and_embedded_clients() {
+    use crate::app::managed_view::{ManagedAttachmentTarget, SelectedContent};
+    use crate::ui::sidebar::machines::RuntimeId;
+
+    let (mut server, first_rx, pane_id) = retained_test_server(b"LOCAL");
+    let (writer, _native_control, native_rx) = test_client_writer();
+    let mut native = test_app_client(Some(false), 2);
+    native.writer = Some(writer);
+    server.clients.insert(2, native);
+    let (writer, _embedded_control, embedded_rx) = test_client_writer();
+    let mut embedded = test_app_client(Some(false), 3);
+    embedded.writer = Some(writer);
+    embedded.embedded_app = true;
+    server.clients.insert(3, embedded);
+    for client in server.clients.values_mut() {
+        client.cell_size = crate::kitty_graphics::HostCellSize {
+            width_px: 10,
+            height_px: 20,
+        };
+    }
+    set_graphics_layer(&mut server, pane_id, vec![1, 2, 3]);
+    server.render_and_stream();
+    for rx in [&first_rx, &native_rx, &embedded_rx] {
+        let frame = read_server_frame(rx.try_recv().expect("initial Native graphics"));
+        let graphics = String::from_utf8_lossy(&frame.graphics);
+        assert!(graphics.contains("a=t"));
+        assert!(graphics.contains("a=p"));
+    }
+
+    let selected = SelectedContent::Managed(ManagedAttachmentTarget {
+        target: api::schema::AttachmentTarget {
+            attachment_id: "remote".into(),
+            generation: 1,
+        },
+        runtime: RuntimeId::Remote {
+            endpoint: "fixture".into(),
+            session: "default".into(),
+            incarnation: "owner".into(),
+        },
+    });
+    server.clients.get_mut(&1).unwrap().presentation.content = selected.clone();
+    // A copied Managed selection must never prevent the embedded client's Native graphics.
+    server.clients.get_mut(&3).unwrap().presentation.content = selected;
+    for id in [2, 3] {
+        server
+            .clients
+            .get_mut(&id)
+            .unwrap()
+            .graphics_surface_reset_pending = true;
+    }
+    server.sync_foreground_client_state();
+    server.render_and_stream();
+    let managed = read_server_frame(first_rx.try_recv().expect("Managed clears old graphics"));
+    let graphics = String::from_utf8_lossy(&managed.graphics);
+    assert!(graphics.contains("a=d,d=I"));
+    assert!(!graphics.contains("a=t"));
+    assert!(!graphics.contains("a=p"));
+    assert!(server.clients[&1].graphics_cache.is_empty());
+    for (id, rx) in [(2, &native_rx), (3, &embedded_rx)] {
+        let frame = read_server_frame(rx.try_recv().expect("concurrent Native graphics rebuild"));
+        let graphics = String::from_utf8_lossy(&frame.graphics);
+        assert!(graphics.contains("a=d,d=I"));
+        assert!(graphics.contains("a=t"));
+        assert!(graphics.contains("a=p"));
+        assert!(!server.clients[&id].graphics_cache.is_empty());
+        assert_eq!(
+            server.clients[&id].presentation.content,
+            SelectedContent::Native
+        );
+    }
+    assert!(matches!(
+        server.render_retained_graphics_update_and_stream(),
+        RetainedGraphicsOutcome::Fallback
+    ));
+
+    server.clients.get_mut(&1).unwrap().presentation.content = SelectedContent::Native;
+    server.sync_foreground_client_state();
+    server.render_and_stream();
+    let restored = read_server_frame(first_rx.try_recv().expect("Native graphics restoration"));
+    let graphics = String::from_utf8_lossy(&restored.graphics);
+    assert!(graphics.contains("a=t"));
+    assert!(graphics.contains("a=p"));
+    assert!(!server.clients[&1].graphics_cache.is_empty());
+}
+
 #[tokio::test]
 async fn retained_update_sends_only_graphics_message() {
     let (mut server, client_rx, pane_id) = retained_test_server(b"aaaa");

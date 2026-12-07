@@ -186,6 +186,50 @@ fn no_contact(listener: &UnixListener) {
 fn operations() -> Vec<(Vec<&'static str>, Value)> {
     vec![
         (
+            vec!["connect", "host", "--remote-session", "remote"],
+            json!({"target":"host", "session":"remote", "binary":"kitsune", "cols":80, "rows":24}),
+        ),
+        (
+            vec!["inventory", "id", "--generation", "7"],
+            json!({"attachment_id":"id", "generation":7}),
+        ),
+        (
+            vec!["refresh", "id", "--generation", "7"],
+            json!({"attachment_id":"id", "generation":7}),
+        ),
+        (
+            vec![
+                "focus",
+                "id",
+                "--generation",
+                "7",
+                "--expected-incarnation",
+                "owner",
+                "--workspace-id",
+                " exact ",
+            ],
+            json!({"target":{"attachment_id":"id", "generation":7}, "expected_incarnation":"owner", "workspace_id":" exact "}),
+        ),
+        (
+            vec![
+                "focus-status",
+                "id",
+                "--generation",
+                "7",
+                "--operation-id",
+                "op",
+            ],
+            json!({"target":{"attachment_id":"id", "generation":7}, "operation_id":"op"}),
+        ),
+        (
+            vec!["paste", "id", "--generation", "7", "--text", "ctrl+/"],
+            json!({"target":{"attachment_id":"id", "generation":7}, "text":"ctrl+/"}),
+        ),
+        (
+            vec!["release-input", "id", "--generation", "7"],
+            json!({"attachment_id":"id", "generation":7}),
+        ),
+        (
             vec![
                 "open",
                 " target ; '$HOME ",
@@ -273,7 +317,7 @@ fn all_operations_forward_exact_payloads_and_raw_envelopes_to_explicit_local_ses
             assert!(!envelope.contains(&0));
             assert_eq!(requests.len(), 2, "unexpected retry/discovery: {requests:?}");
             assert_eq!(requests[0], json!({"id":"api-client:status", "method":"ping", "params":{}}));
-            assert_eq!(requests[1], json!({"id":id, "method":format!("attachment.{op}"), "params":params}));
+            assert_eq!(requests[1], json!({"id":id, "method":format!("attachment.{}", op.replace('-', "_")), "params":params}));
             no_contact(&inherited);
             no_contact(&inherited_client);
         }
@@ -316,7 +360,7 @@ fn invalid_arguments_fail_before_config_or_socket_io() {
         let mut unknown = tail.clone();
         unknown.push("--unknown");
         invalid.push(unknown);
-        if tail[0] != "open" && tail[0] != "list" {
+        if tail[0] != "open" && tail[0] != "list" && tail[0] != "connect" {
             for generation in ["0", "-1", "18446744073709551616", "no", ""] {
                 let mut bad = tail.clone();
                 bad[3] = generation;

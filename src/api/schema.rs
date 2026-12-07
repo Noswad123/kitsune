@@ -110,6 +110,20 @@ pub struct Request {
 // the simple serde shape and avoids boxing churn across every caller.
 #[allow(clippy::large_enum_variant)]
 pub enum Method {
+    #[serde(rename = "attachment.connect")]
+    AttachmentConnect(AttachmentConnectParams),
+    #[serde(rename = "attachment.inventory")]
+    AttachmentInventory(AttachmentTarget),
+    #[serde(rename = "attachment.refresh")]
+    AttachmentRefresh(AttachmentTarget),
+    #[serde(rename = "attachment.focus")]
+    AttachmentFocus(AttachmentFocusParams),
+    #[serde(rename = "attachment.focus_status")]
+    AttachmentFocusStatus(AttachmentOperationRef),
+    #[serde(rename = "attachment.paste")]
+    AttachmentPaste(AttachmentPasteParams),
+    #[serde(rename = "attachment.release_input")]
+    AttachmentReleaseInput(AttachmentTarget),
     #[serde(rename = "attachment.open")]
     AttachmentOpen(AttachmentOpenParams),
     #[serde(rename = "attachment.list")]

@@ -344,6 +344,10 @@ pub struct LoadedConfig {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct KeysConfig {
+    /// Connect to a managed machine. Default: "prefix+shift+c".
+    pub connect_machine: BindingConfig,
+    /// Managed-only outer control chord. One direct modified chord, no timeout.
+    pub outer_control: BindingConfig,
     /// Prefix key to enter prefix mode (e.g. "ctrl+b", "f12", "esc").
     pub prefix: String,
     /// Open keybinding help. Default: "prefix+?"
@@ -467,6 +471,10 @@ pub struct KeysConfig {
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct KeysConfigOverlay {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connect_machine: Option<BindingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outer_control: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prefix: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -601,6 +609,8 @@ impl<'de> Deserialize<'de> for KeysConfig {
         }
 
         apply_field!(prefix);
+        apply_field!(connect_machine);
+        apply_field!(outer_control);
         apply_field!(help);
         apply_field!(settings);
         apply_field!(new_workspace);
@@ -701,6 +711,8 @@ impl KeysConfig {
         }
 
         profile.prefix = Some(self.prefix.clone());
+        copy_effective_action_field!(connect_machine, keybinds.connect_machine);
+        copy_effective_action_field!(outer_control, keybinds.outer_control);
         copy_effective_action_field!(help, keybinds.help);
         copy_effective_action_field!(settings, keybinds.settings);
         copy_effective_action_field!(new_workspace, keybinds.new_workspace);
@@ -964,6 +976,8 @@ pub struct ExperimentalConfig {
 impl Default for KeysConfig {
     fn default() -> Self {
         Self {
+            connect_machine: BindingConfig::one("prefix+shift+c"),
+            outer_control: BindingConfig::one("ctrl+/"),
             prefix: "ctrl+b".into(),
             help: BindingConfig::one("prefix+?"),
             settings: BindingConfig::one("prefix+s"),

@@ -97,6 +97,11 @@ pub(super) fn keybind_help_groups(app: &AppState) -> Vec<HelpGroup> {
                 "prefix mode",
             ),
             help_entry(keybind_label(&kb.help), "keybinds"),
+            help_entry(keybind_label(&kb.connect_machine), "connect machine"),
+            help_entry(
+                keybind_label(&kb.outer_control),
+                "managed outer controls (Esc leaves; repeat sends literal)",
+            ),
             help_entry(
                 keybind_label(&kb.workspace_picker),
                 "workspace / pane maintenance",

@@ -1742,6 +1742,9 @@ async fn run_client_loop(
                 ServerMessage::Welcome { .. } => {
                     debug!("received unexpected Welcome in main loop");
                 }
+                ServerMessage::InputFenceResult { .. } => {
+                    debug!("received unexpected input-fence result in interactive client");
+                }
             },
             ClientLoopEvent::ServerDisconnected => {
                 return Err(ClientError::ConnectionLost(io::Error::new(

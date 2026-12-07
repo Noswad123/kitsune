@@ -9,6 +9,18 @@ pub const RUNTIME_CONTROL_VERSION: u32 = 1;
 pub const EMBEDDED_ATTACHMENT_VERSION: u32 = 1;
 
 pub const ATTACHMENT_STREAM_VERSION: u32 = 1;
+pub const ATTACHMENT_CONTROL_VERSION: u32 = 1;
+pub const ATTACHMENT_INPUT_FENCE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AttachmentInputFenceDescriptor {
+    pub version: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AttachmentControlDescriptor {
+    pub version: u32,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AttachmentStreamDescriptor {
@@ -27,6 +39,10 @@ pub struct RuntimeControlDescriptor {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RuntimeDescription {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_input_fence: Option<AttachmentInputFenceDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_control: Option<AttachmentControlDescriptor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment_stream: Option<AttachmentStreamDescriptor>,
     pub runtime_control: RuntimeControlDescriptor,
@@ -74,6 +90,8 @@ mod tests {
         let runtime: RuntimeDescription = serde_json::from_value(old.clone()).unwrap();
         assert_eq!(runtime.embedded_attachment, None);
         assert_eq!(runtime.attachment_stream, None);
+        assert_eq!(runtime.attachment_control, None);
+        assert_eq!(runtime.attachment_input_fence, None);
         assert_eq!(serde_json::to_value(&runtime).unwrap(), old);
         for version in [EMBEDDED_ATTACHMENT_VERSION, 99] {
             let mut advertised = old.clone();
@@ -95,12 +113,34 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!("attachment_stream")));
+        assert!(!schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("attachment_control")));
+        assert!(!schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("attachment_input_fence")));
         let mut advertised = old;
         advertised["attachment_stream"] = json!({"version": ATTACHMENT_STREAM_VERSION});
         let runtime: RuntimeDescription = serde_json::from_value(advertised.clone()).unwrap();
         assert_eq!(
             runtime.attachment_stream,
             Some(AttachmentStreamDescriptor { version: 1 })
+        );
+        assert_eq!(serde_json::to_value(runtime).unwrap(), advertised);
+        advertised["attachment_input_fence"] = json!({"version":ATTACHMENT_INPUT_FENCE_VERSION});
+        let runtime: RuntimeDescription = serde_json::from_value(advertised.clone()).unwrap();
+        assert_eq!(
+            runtime.attachment_input_fence,
+            Some(AttachmentInputFenceDescriptor { version: 1 })
+        );
+        assert_eq!(serde_json::to_value(runtime).unwrap(), advertised);
+        advertised["attachment_control"] = json!({"version":ATTACHMENT_CONTROL_VERSION});
+        let runtime: RuntimeDescription = serde_json::from_value(advertised.clone()).unwrap();
+        assert_eq!(
+            runtime.attachment_control,
+            Some(AttachmentControlDescriptor { version: 1 })
         );
         assert_eq!(serde_json::to_value(runtime).unwrap(), advertised);
     }
@@ -122,6 +162,8 @@ mod tests {
         let request: Request = serde_json::from_value(focus.clone()).unwrap();
         assert_eq!(serde_json::to_value(request).unwrap(), focus);
         let runtime = RuntimeDescription {
+            attachment_input_fence: None,
+            attachment_control: None,
             attachment_stream: None,
             embedded_attachment: None,
             runtime_control: RuntimeControlDescriptor {

@@ -26,6 +26,13 @@ pub(crate) fn request_skips_default_workspace(request: &Request) -> bool {
             &request.method,
             Method::ServerStop(_)
                 | Method::AttachmentOpen(_)
+                | Method::AttachmentConnect(_)
+                | Method::AttachmentInventory(_)
+                | Method::AttachmentRefresh(_)
+                | Method::AttachmentFocus(_)
+                | Method::AttachmentFocusStatus(_)
+                | Method::AttachmentPaste(_)
+                | Method::AttachmentReleaseInput(_)
                 | Method::AttachmentList(_)
                 | Method::AttachmentInspect(_)
                 | Method::AttachmentRead(_)

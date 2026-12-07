@@ -453,6 +453,7 @@ const MAX_CLIPBOARD_BYTES: usize = 192 * 1024;
 
 #[derive(Default)]
 struct TerminalCallbackState {
+    isolated: bool,
     write_pty: Option<Box<WritePtyCallback>>,
     pwd_changes: Vec<Vec<u8>>,
     clipboard_writes: Vec<Vec<u8>>,
@@ -516,6 +517,9 @@ unsafe fn capture_clipboard_write(
     write: *const ffi::GhosttyClipboardWrite,
 ) -> ffi::GhosttyClipboardWriteResult {
     if userdata.is_null() || write.is_null() {
+        return ffi::GhosttyClipboardWriteResult_GHOSTTY_CLIPBOARD_WRITE_RESULT_INVALID_DATA;
+    }
+    if unsafe { &*userdata.cast::<TerminalCallbackState>() }.isolated {
         return ffi::GhosttyClipboardWriteResult_GHOSTTY_CLIPBOARD_WRITE_RESULT_INVALID_DATA;
     }
 
@@ -585,6 +589,9 @@ unsafe fn borrowed_bytes<'a>(value: ffi::GhosttyString) -> Option<&'a [u8]> {
 
 unsafe extern "C" fn pwd_changed_trampoline(terminal: ffi::GhosttyTerminal, userdata: *mut c_void) {
     if terminal.is_null() || userdata.is_null() {
+        return;
+    }
+    if unsafe { &*userdata.cast::<TerminalCallbackState>() }.isolated {
         return;
     }
     let mut pwd = ffi::GhosttyString::default();
@@ -667,7 +674,7 @@ fn decode_png_rgba(bytes: &[u8]) -> Option<DecodedPng> {
         png::ColorType::Rgba => frame.to_vec(),
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
-            for rgb in frame.chunks_exact(3) {
+            for rgb in frame.as_chunks::<3>().0 {
                 out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
             out
@@ -681,7 +688,7 @@ fn decode_png_rgba(bytes: &[u8]) -> Option<DecodedPng> {
         }
         png::ColorType::GrayscaleAlpha => {
             let mut out = Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
-            for ga in frame.chunks_exact(2) {
+            for ga in frame.as_chunks::<2>().0 {
                 out.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
             }
             out
@@ -740,6 +747,45 @@ pub struct Terminal {
 }
 
 impl Terminal {
+    pub(crate) fn new_isolated(cols: u16, rows: u16) -> Result<Self, Error> {
+        let mut terminal = Self::new(cols, rows, 0)?;
+        terminal.callback_state.isolated = true;
+        terminal.set_write_pty_callback(|_| {})?;
+        let disabled = false;
+        let limit = 0u64;
+        let apc_limit = 8192usize;
+        // Managed display bytes may not read host files, allocate images or emit replies.
+        // SAFETY: each option receives its documented scalar type on a live terminal.
+        unsafe {
+            for option in [
+                ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
+                ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE,
+                ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM,
+            ] {
+                ffi::ghostty_terminal_set(terminal.raw, option, (&disabled as *const bool).cast())
+                    .into_result()?;
+            }
+            ffi::ghostty_terminal_set(
+                terminal.raw,
+                ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                (&limit as *const u64).cast(),
+            )
+            .into_result()?;
+            for option in [
+                ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES,
+                ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES_KITTY,
+            ] {
+                ffi::ghostty_terminal_set(
+                    terminal.raw,
+                    option,
+                    (&apc_limit as *const usize).cast(),
+                )
+                .into_result()?;
+            }
+        }
+        Ok(terminal)
+    }
+
     pub fn new(cols: u16, rows: u16, max_scrollback: usize) -> Result<Self, Error> {
         let mut raw = ptr::null_mut();
         let options = ffi::GhosttyTerminalOptions {
@@ -3130,6 +3176,35 @@ impl<'a> RowCellIter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn png_rgb_and_grayscale_alpha_decode_to_exact_rgba_pixels() {
+        for (color_type, pixels, expected) in [
+            (
+                png::ColorType::Rgb,
+                vec![10, 20, 30, 40, 50, 60],
+                vec![10, 20, 30, 255, 40, 50, 60, 255],
+            ),
+            (
+                png::ColorType::GrayscaleAlpha,
+                vec![10, 0, 200, 128],
+                vec![10, 10, 10, 0, 200, 200, 200, 128],
+            ),
+        ] {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+                encoder.set_color(color_type);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder.write_header().unwrap();
+                writer.write_image_data(&pixels).unwrap();
+                writer.finish().unwrap();
+            }
+            let decoded = decode_png_rgba(&bytes).unwrap();
+            assert_eq!((decoded.width, decoded.height), (2, 1));
+            assert_eq!(decoded.data, expected, "{color_type:?}");
+        }
+    }
 
     fn write_numbered_lines(terminal: &mut Terminal, count: usize) {
         for i in 0..count {

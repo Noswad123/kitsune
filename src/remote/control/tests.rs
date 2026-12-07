@@ -325,6 +325,29 @@ mod controlled {
     }
 
     #[test]
+    fn optional_input_fence_requires_its_stream_control_and_embedded_dependencies() {
+        let mut response = describe();
+        assert!(validate(&response).is_ok());
+        response["result"]["runtime"]["attachment_input_fence"] = json!({"version":1});
+        assert!(validate(&response).is_err());
+        for capability in [
+            "attachment_control",
+            "attachment_stream",
+            "embedded_attachment",
+        ] {
+            response["result"]["runtime"][capability] = json!({"version":1});
+        }
+        assert!(validate(&response).is_ok());
+        response["result"]["runtime"]["attachment_input_fence"] = json!({"version":99});
+        assert!(
+            validate(&response).is_ok(),
+            "unknown optional versions are not local wire negotiation"
+        );
+        response["result"]["runtime"]["attachment_input_fence"] = json!({"version":"1"});
+        assert!(validate(&response).is_err());
+    }
+
+    #[test]
     fn strict_parser_rejects_duplicate_keys_at_every_depth_and_trailing_documents() {
         for bytes in [
             r#"{"id":"cli:api:describe","id":"cli:api:describe","result":{}}"#,

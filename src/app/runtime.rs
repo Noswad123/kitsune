@@ -91,13 +91,13 @@ impl App {
 
     pub(super) async fn handle_raw_input_batch(
         &mut self,
-        first: crate::raw_input::RawInputEvent,
+        first: crate::raw_input::RawInputEnvelope,
     ) -> bool {
-        let mut changed = self.handle_raw_input_event(first).await;
+        let mut changed = self.handle_raw_input_envelope(first).await;
 
         while let Some(rx) = self.input_rx.as_mut() {
             match rx.try_recv() {
-                Ok(event) => changed |= self.handle_raw_input_event(event).await,
+                Ok(event) => changed |= self.handle_raw_input_envelope(event).await,
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                     self.input_rx = None;
@@ -107,6 +107,19 @@ impl App {
         }
 
         changed
+    }
+
+    pub(super) async fn handle_raw_input_envelope(
+        &mut self,
+        input: crate::raw_input::RawInputEnvelope,
+    ) -> bool {
+        let source = super::LOCAL_INPUT_SOURCE;
+        if self.route_managed_input(source, &input.event, input.bytes.as_deref())
+            || self.handle_outer_dialog_input(source, &input.event)
+        {
+            return true;
+        }
+        self.handle_raw_input_event(input.event).await
     }
 
     pub(super) async fn handle_raw_input_event(
@@ -157,12 +170,10 @@ impl App {
                         if let Some(pressed) =
                             self.pressed_terminal_keys.get(&pressed_key_id).cloned()
                         {
-                            if !self
+                            // A rejected repeat does not discharge the original press.
+                            let _ = self
                                 .forward_terminal_key_to_target(&pressed.target, key)
-                                .await
-                            {
-                                self.pressed_terminal_keys.remove(&pressed_key_id);
-                            }
+                                .await;
                             true
                         } else if (self.state.popup_pane.is_some()
                             || self.state.mode == crate::app::Mode::Terminal)
@@ -176,10 +187,15 @@ impl App {
                     }
                     crossterm::event::KeyEventKind::Release => {
                         self.suppressed_repeat_keys.remove(&pressed_key_id);
-                        if let Some(pressed) = self.pressed_terminal_keys.remove(&pressed_key_id) {
-                            let _ = self
+                        if let Some(pressed) =
+                            self.pressed_terminal_keys.get(&pressed_key_id).cloned()
+                        {
+                            if self
                                 .forward_terminal_key_to_target(&pressed.target, key)
-                                .await;
+                                .await
+                            {
+                                self.pressed_terminal_keys.remove(&pressed_key_id);
+                            }
                         }
                         false
                     }
@@ -202,17 +218,29 @@ impl App {
                 true
             }
             crate::raw_input::RawInputEvent::OuterFocusGained => {
-                self.send_outer_focus_event(crate::ghostty::FocusEvent::Gained);
+                let managed = self
+                    .managed_input_context(super::LOCAL_INPUT_SOURCE)
+                    .is_some();
+                if !managed {
+                    self.send_outer_focus_event(crate::ghostty::FocusEvent::Gained);
+                }
                 if self.state.redraw_on_focus_gained {
                     self.request_repaint();
                 }
                 self.state.outer_terminal_focus = Some(true);
-                self.state.mark_active_tab_seen();
+                if !managed {
+                    self.state.mark_active_tab_seen();
+                }
                 true
             }
             crate::raw_input::RawInputEvent::OuterFocusLost => {
                 self.release_input_source(super::LOCAL_INPUT_SOURCE).await;
-                self.send_outer_focus_event(crate::ghostty::FocusEvent::Lost);
+                if self
+                    .managed_input_context(super::LOCAL_INPUT_SOURCE)
+                    .is_none()
+                {
+                    self.send_outer_focus_event(crate::ghostty::FocusEvent::Lost);
+                }
                 self.state.outer_terminal_focus = Some(false);
                 false
             }
@@ -582,6 +610,29 @@ mod tests {
     use super::*;
     use crate::app::state;
     use crate::workspace::Workspace;
+
+    #[tokio::test]
+    async fn rejected_standalone_repeat_and_keyup_preserve_release_obligation() {
+        use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+        let mut app = crate::app::test_support::app_from_state(state::AppState::test_new());
+        let key = crate::input::TerminalKey::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        let id = pressed_key_identity(super::super::LOCAL_INPUT_SOURCE, &key);
+        let target = super::super::TerminalInputTarget {
+            terminal_id: crate::terminal::TerminalId::alloc(),
+        };
+        app.pressed_terminal_keys.insert(
+            id,
+            super::super::PressedTerminalKey {
+                target: target.clone(),
+                key,
+            },
+        );
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            app.handle_raw_input_event(crate::raw_input::RawInputEvent::Key(key.with_kind(kind)))
+                .await;
+            assert_eq!(app.pressed_terminal_keys[&id].target, target);
+        }
+    }
 
     #[test]
     fn integration_running_animates_quiet_local_and_headless_without_fact_refresh() {

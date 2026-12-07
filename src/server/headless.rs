@@ -239,6 +239,42 @@ const SHUTDOWN_API_TIMEOUT: Duration = Duration::from_secs(5);
 /// avoid reintroducing the idle CPU spin.
 const CLIENT_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Explicit ownership survives clearing App's regular FocusLost key map.
+#[cfg(unix)]
+pub(crate) struct CheckedInputRelease {
+    pub(crate) pressed: Vec<crate::app::PressedTerminalKey>,
+    pub(crate) touched: std::collections::HashSet<crate::terminal::TerminalId>,
+    pub(crate) receipts: Vec<std::sync::mpsc::Receiver<std::io::Result<()>>>,
+    pub(crate) deadline: Instant,
+    pub(crate) failed: bool,
+}
+
+#[cfg(unix)]
+impl CheckedInputRelease {
+    pub(crate) fn poll(&mut self, now: Instant) -> Option<bool> {
+        self.receipts.retain(|receipt| match receipt.try_recv() {
+            Ok(Ok(())) => false,
+            Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.failed = true;
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+        });
+        if now >= self.deadline && !self.receipts.is_empty() {
+            self.failed = true;
+            return Some(false);
+        }
+        self.receipts.is_empty().then_some(!self.failed)
+    }
+}
+
+#[cfg(unix)]
+struct SourceRelease {
+    obligation: CheckedInputRelease,
+    request: Option<String>,
+    completed: Option<bool>,
+}
+
 // ---------------------------------------------------------------------------
 // Headless server
 // ---------------------------------------------------------------------------
@@ -287,6 +323,8 @@ pub struct HeadlessServer {
     server_event_rx: mpsc::Receiver<ServerEvent>,
     /// Sender for server events (cloned for each client thread).
     server_event_tx: mpsc::Sender<ServerEvent>,
+    #[cfg(unix)]
+    input_releases: HashMap<u64, SourceRelease>,
 }
 
 fn apply_terminal_attach_scroll(
@@ -481,6 +519,8 @@ impl HeadlessServer {
             should_quit,
             server_event_rx,
             server_event_tx,
+            #[cfg(unix)]
+            input_releases: HashMap::new(),
         })
     }
 
@@ -588,7 +628,9 @@ impl HeadlessServer {
                 crate::render_prof::event("full_render_cause.api_requests");
             }
 
-            self.app.sync_focus_events();
+            if !self.app.state.managed_active() {
+                self.app.sync_focus_events();
+            }
             self.app.sync_session_save_schedule();
 
             // 4. Accept new client connections.
@@ -618,6 +660,8 @@ impl HeadlessServer {
 
             // 6. Handle scheduled tasks.
             let now = Instant::now();
+            #[cfg(unix)]
+            self.poll_input_releases(now);
             if self.handle_scheduled_tasks_headless(now, needs_render) {
                 needs_render = true;
                 needs_full_render = true;
@@ -698,6 +742,20 @@ impl HeadlessServer {
                 )
                 .map(|deadline| deadline.min(now + CLIENT_ACCEPT_POLL_INTERVAL))
                 .or(Some(now + CLIENT_ACCEPT_POLL_INTERVAL));
+            #[cfg(unix)]
+            let next_deadline = if self
+                .input_releases
+                .values()
+                .any(|release| release.completed.is_none())
+            {
+                Some(
+                    next_deadline
+                        .unwrap_or(now)
+                        .min(now + Duration::from_millis(10)),
+                )
+            } else {
+                next_deadline
+            };
             let event = {
                 tokio::select! {
                     maybe_api = self.app.api_rx.recv() => match maybe_api {
@@ -976,6 +1034,8 @@ impl HeadlessServer {
             return;
         }
         let Some(client_id) = self.foreground_client_id else {
+            self.app
+                .project_managed_client(0, &Default::default(), false);
             return;
         };
         let Some(client) = self.clients.get(&client_id) else {
@@ -1008,6 +1068,8 @@ impl HeadlessServer {
 
     fn sync_foreground_client_state(&mut self) {
         let Some(client_id) = self.foreground_client_id else {
+            self.app
+                .project_managed_client(0, &Default::default(), false);
             self.app.state.embedded_app = false;
             self.effective_size = (MIN_COLS, MIN_ROWS);
             self.app.state.outer_terminal_focus = None;
@@ -1019,6 +1081,8 @@ impl HeadlessServer {
         };
         let Some(client) = self.clients.get(&client_id) else {
             self.set_foreground_client_id(None);
+            self.app
+                .project_managed_client(0, &Default::default(), false);
             self.app.state.embedded_app = false;
             self.effective_size = (MIN_COLS, MIN_ROWS);
             self.app.state.outer_terminal_focus = None;
@@ -1049,6 +1113,8 @@ impl HeadlessServer {
             .clone();
 
         self.effective_size = terminal_size;
+        self.app
+            .project_managed_client(client_id, &client.presentation.clone(), embedded_app);
         self.app.state.embedded_app = embedded_app;
         self.app.state.outer_terminal_focus = outer_terminal_focus;
         self.app.state.host_cell_size = host_cell_size;
@@ -1376,6 +1442,14 @@ impl HeadlessServer {
     fn set_foreground_client_id(&mut self, client_id: Option<u64>) -> bool {
         let changed = self.foreground_client_id != client_id;
         if changed {
+            if let Some(previous) = self.foreground_client_id {
+                #[cfg(unix)]
+                self.begin_source_release(previous, None);
+                self.app.clear_input_source(previous);
+                if let Some(client) = self.clients.get_mut(&previous) {
+                    client.presentation = self.app.capture_managed_client();
+                }
+            }
             // Equal geometry does not mean this client received the captured frame.
             self.app.state.integration_views_displayed = None;
             self.app.state.integration_inspector.displayed = None;
@@ -1417,6 +1491,8 @@ impl HeadlessServer {
 
     fn remove_client(&mut self, client_id: u64) -> bool {
         let was_foreground = self.foreground_client_id == Some(client_id);
+        #[cfg(unix)]
+        self.begin_source_release(client_id, None);
         self.app.clear_input_source(client_id);
         self.send_client_graphics_cleanup(client_id);
         let removed = self.clients.remove(&client_id);
@@ -2260,6 +2336,144 @@ impl HeadlessServer {
         client_id: u64,
         events: Vec<crate::raw_input::RawInputEvent>,
     ) -> bool {
+        self.handle_client_input_envelopes(
+            client_id,
+            events
+                .into_iter()
+                .map(|event| crate::raw_input::RawInputEnvelope { event, bytes: None })
+                .collect(),
+        )
+    }
+
+    #[cfg(unix)]
+    fn begin_source_release(&mut self, client_id: u64, request: Option<String>) {
+        self.poll_input_releases(Instant::now());
+        if let Some(existing) = self.input_releases.get_mut(&client_id) {
+            if let Some(id) = request {
+                if existing.request.is_none() && existing.completed.is_none() {
+                    existing.request = Some(id);
+                } else {
+                    self.send_to_client(
+                        client_id,
+                        ServerMessage::InputFenceResult {
+                            id,
+                            error: Some("source release is failed or already in flight".into()),
+                        },
+                    );
+                }
+            }
+            return;
+        }
+        if !self.clients.contains_key(&client_id) {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let obligation = self.app.begin_checked_input_release(client_id, deadline);
+        self.input_releases.insert(
+            client_id,
+            SourceRelease {
+                obligation,
+                request,
+                completed: None,
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    fn poll_input_releases(&mut self, now: Instant) {
+        let mut results = Vec::new();
+        self.input_releases.retain(|client_id, release| {
+            if release.completed.is_none() {
+                if let Some(success) = release.obligation.poll(now) {
+                    release.completed = Some(success);
+                    if !success {
+                        warn!(
+                            client_id,
+                            held_keys = release.obligation.pressed.len(),
+                            terminals = release.obligation.touched.len(),
+                            "checked input release failed; source blocked until reconnect"
+                        );
+                    }
+                    if let Some(id) = release.request.take() {
+                        results.push((
+                            *client_id,
+                            ServerMessage::InputFenceResult {
+                                id,
+                                error: (!success).then(|| "physical input release failed".into()),
+                            },
+                        ));
+                    }
+                }
+            }
+            // A failed live source remains blocked. Disconnected source IDs are
+            // never reused; terminal failure is explicit, not silently forgotten.
+            release.completed != Some(true)
+                && (release.completed.is_none() || self.clients.contains_key(client_id))
+        });
+        for (client_id, result) in results {
+            self.send_to_client(client_id, result);
+        }
+    }
+
+    fn handle_client_input_envelopes(
+        &mut self,
+        client_id: u64,
+        envelopes: Vec<crate::raw_input::RawInputEnvelope>,
+    ) -> bool {
+        #[cfg(unix)]
+        {
+            self.poll_input_releases(Instant::now());
+            if self.input_releases.contains_key(&client_id) {
+                return false;
+            }
+            let mut changed = false;
+            let mut chunk = Vec::new();
+            for envelope in envelopes {
+                if !matches!(
+                    envelope.event,
+                    crate::raw_input::RawInputEvent::OuterFocusLost
+                ) {
+                    chunk.push(envelope);
+                    continue;
+                }
+                // Route earlier keys before the snapshot, even in the same read.
+                if !chunk.is_empty() {
+                    changed |=
+                        self.route_client_input_envelopes(client_id, std::mem::take(&mut chunk));
+                }
+                self.begin_source_release(client_id, None);
+                self.update_client_outer_focus_from_events(
+                    client_id,
+                    &[crate::raw_input::RawInputEvent::OuterFocusLost],
+                );
+                self.app.clear_input_source(client_id);
+                if self.foreground_client_id == Some(client_id) {
+                    // Preserve native focus reporting, but the regular release
+                    // path now sees an empty key map and cannot duplicate keyups.
+                    self.app
+                        .route_client_envelopes_from(client_id, vec![envelope], false);
+                }
+                self.poll_input_releases(Instant::now());
+                if self.input_releases.contains_key(&client_id) {
+                    // No subsequent input crosses unresolved release; no replay.
+                    return changed;
+                }
+            }
+            (!chunk.is_empty() && self.route_client_input_envelopes(client_id, chunk)) || changed
+        }
+        #[cfg(not(unix))]
+        self.route_client_input_envelopes(client_id, envelopes)
+    }
+
+    fn route_client_input_envelopes(
+        &mut self,
+        client_id: u64,
+        envelopes: Vec<crate::raw_input::RawInputEnvelope>,
+    ) -> bool {
+        let events: Vec<_> = envelopes
+            .iter()
+            .map(|envelope| envelope.event.clone())
+            .collect();
         let source_was_foreground = self.foreground_client_id == Some(client_id);
         let source_is_full_app = self
             .clients
@@ -2283,6 +2497,7 @@ impl HeadlessServer {
         }
         if source_is_full_app {
             self.update_client_outer_focus_from_events(client_id, &events);
+            #[cfg(not(unix))]
             if events
                 .iter()
                 .any(|event| matches!(event, crate::raw_input::RawInputEvent::OuterFocusLost))
@@ -2290,7 +2505,26 @@ impl HeadlessServer {
                 self.app.clear_input_source(client_id);
             }
         }
-        let events = events_for_app_routing(events, source_was_foreground, source_is_full_app);
+        let mut routing_foreground = source_was_foreground;
+        let envelopes: Vec<_> = envelopes
+            .into_iter()
+            .filter(|envelope| {
+                let keep = !events_for_app_routing(
+                    vec![envelope.event.clone()],
+                    routing_foreground,
+                    source_is_full_app,
+                )
+                .is_empty();
+                if keep && events_include_interaction(std::slice::from_ref(&envelope.event)) {
+                    routing_foreground = true;
+                }
+                keep
+            })
+            .collect();
+        let events: Vec<_> = envelopes
+            .iter()
+            .map(|envelope| envelope.event.clone())
+            .collect();
         let interaction = events_include_interaction(&events);
         let foreground_changed = if interaction {
             self.promote_client_to_foreground(client_id)
@@ -2303,7 +2537,13 @@ impl HeadlessServer {
         let theme_changed = self.update_client_host_theme_from_events(client_id, &events);
         // Client-local theme reports were applied above; routing them again would update every
         // pane once per palette entry instead of once per captured batch.
-        self.app.route_client_events_from(client_id, events, false);
+        if self.foreground_client_id == Some(client_id) {
+            self.app
+                .route_client_envelopes_from(client_id, envelopes, false);
+            if let Some(client) = self.clients.get_mut(&client_id) {
+                client.presentation = self.app.capture_managed_client();
+            }
+        }
         if self.app.take_config_reloaded_from_disk() {
             self.reload_server_config(false);
         } else {
@@ -2312,6 +2552,7 @@ impl HeadlessServer {
         // Cached focus is not evidence of attention after API navigation. Only
         // routed full-client interaction acknowledges the now-visible tab.
         if interaction
+            && !self.app.state.managed_active()
             && source_is_full_app
             && self.foreground_client_id == Some(client_id)
             && self.foreground_client_outer_focus() == Some(true)
@@ -2347,6 +2588,47 @@ impl HeadlessServer {
         }
 
         match ev {
+            ServerEvent::ClientInputFence { client_id, id } => {
+                #[cfg(unix)]
+                {
+                    if !self
+                        .clients
+                        .get(&client_id)
+                        .is_some_and(|client| client.embedded_app)
+                    {
+                        self.send_to_client(
+                            client_id,
+                            ServerMessage::InputFenceResult {
+                                id,
+                                error: Some("input fence requires embedded admission".into()),
+                            },
+                        );
+                        return false;
+                    }
+                    // Complete/cancel the source parser before release. Its final
+                    // routable events still belong to the pre-fence input epoch.
+                    let pending = self
+                        .clients
+                        .get_mut(&client_id)
+                        .map(|client| std::mem::take(&mut client.raw_input).flush_preserving())
+                        .unwrap_or_default();
+                    if !pending.is_empty() {
+                        self.handle_client_input_envelopes(client_id, pending);
+                    }
+                    self.begin_source_release(client_id, Some(id));
+                    self.app.clear_input_source(client_id);
+                    self.poll_input_releases(Instant::now());
+                }
+                #[cfg(not(unix))]
+                self.send_to_client(
+                    client_id,
+                    ServerMessage::InputFenceResult {
+                        id,
+                        error: Some("checked input release is unsupported".into()),
+                    },
+                );
+                false
+            }
             ServerEvent::ClientConnected {
                 client_id,
                 cols,
@@ -2437,10 +2719,20 @@ impl HeadlessServer {
                 column,
                 row,
                 modifiers,
-            } => self.handle_terminal_attach_scroll(
-                client_id, source, direction, lines, column, row, modifiers,
-            ),
+            } => {
+                #[cfg(unix)]
+                if self.input_releases.contains_key(&client_id) {
+                    return false;
+                }
+                self.handle_terminal_attach_scroll(
+                    client_id, source, direction, lines, column, row, modifiers,
+                )
+            }
             ServerEvent::ClientInput { client_id, data } => {
+                #[cfg(unix)]
+                if self.input_releases.contains_key(&client_id) {
+                    return false;
+                }
                 if self.handoff_in_progress {
                     debug!(
                         client_id,
@@ -2469,18 +2761,22 @@ impl HeadlessServer {
                     return false;
                 }
                 let events = if let Some(client) = self.clients.get_mut(&client_id) {
-                    let mut events = client.raw_input.push(&data);
+                    let mut events = client.raw_input.push_preserving(&data);
                     // The thin client only forwards a bare ESC after its local input timeout.
                     if data.as_slice() == b"\x1b" {
-                        events.extend(client.raw_input.flush_timeout());
+                        events.extend(client.raw_input.flush_preserving());
                     }
                     events
                 } else {
                     Vec::new()
                 };
-                self.handle_client_input_events(client_id, events)
+                self.handle_client_input_envelopes(client_id, events)
             }
             ServerEvent::ClientInputEvents { client_id, events } => {
+                #[cfg(unix)]
+                if self.input_releases.contains_key(&client_id) {
+                    return false;
+                }
                 if self.handoff_in_progress {
                     debug!(
                         client_id,
@@ -2528,6 +2824,27 @@ impl HeadlessServer {
                 extension,
                 data,
             } => {
+                #[cfg(unix)]
+                if self.input_releases.contains_key(&client_id) {
+                    return false;
+                }
+                if self.clients.get(&client_id).is_some_and(|client| {
+                    !client.embedded_app
+                        && matches!(
+                            client.presentation.content,
+                            crate::app::managed_view::SelectedContent::Managed(_)
+                        )
+                }) {
+                    self.send_to_client(
+                        client_id,
+                        ServerMessage::Notify {
+                            kind: protocol::NotifyKind::Toast,
+                            message: "Remote image paste is not supported".into(),
+                            body: None,
+                        },
+                    );
+                    return false;
+                }
                 debug!(
                     client_id,
                     len = data.len(),
@@ -2876,28 +3193,37 @@ impl HeadlessServer {
     }
 
     fn stream_host_mouse_capture_mode(&mut self) {
-        let enabled = self
-            .app
-            .state
-            .should_capture_host_mouse_from(&self.app.terminal_runtimes);
-        let serialized = match Self::frame_server_message(&ServerMessage::MouseCapture { enabled })
-        {
-            Ok(framed) => framed,
-            Err(err) => {
-                warn!(err = %err, "failed to serialize mouse capture mode for clients");
-                return;
-            }
-        };
+        let (native_enabled, _) = self.app.native_presentation_host_modes();
 
         let mut broken_clients: Vec<u64> = Vec::new();
         for (&client_id, client) in &mut self.clients {
             if !client.is_full_app_client() {
                 continue;
             }
+            let enabled = match &client.presentation.content {
+                crate::app::managed_view::SelectedContent::Managed(selected)
+                    if !client.embedded_app =>
+                {
+                    self.app.state.mouse_capture
+                        || client.presentation.outer_control
+                        || client.presentation.connect_dialog.is_some()
+                        || self
+                            .app
+                            .attachments
+                            .inspect(&selected.target)
+                            .is_ok_and(|info| info.modes.mouse_capture)
+                }
+                _ => native_enabled,
+            };
             if client.host_mouse_capture_active == Some(enabled) {
                 continue;
             }
             let Some(writer) = &client.writer else {
+                continue;
+            };
+            let Ok(serialized) =
+                Self::frame_server_message(&ServerMessage::MouseCapture { enabled })
+            else {
                 continue;
             };
             if writer.control.send(serialized.clone()).is_err() {
@@ -2917,25 +3243,34 @@ impl HeadlessServer {
     }
 
     fn stream_host_keyboard_enhancement_flags(&mut self) {
-        let report_all_keys = self.app.host_keyboard_report_all_requested();
-        let serialized = match Self::frame_server_message(&ServerMessage::KittyKeyboardReportAll {
-            enabled: report_all_keys,
-        }) {
-            Ok(framed) => framed,
-            Err(err) => {
-                warn!(err = %err, "failed to serialize keyboard enhancement flags for clients");
-                return;
-            }
-        };
+        let (_, native_report_all) = self.app.native_presentation_host_modes();
 
         let mut broken_clients = Vec::new();
         for (&client_id, client) in &mut self.clients {
+            let report_all_keys = match &client.presentation.content {
+                crate::app::managed_view::SelectedContent::Managed(selected)
+                    if !client.embedded_app =>
+                {
+                    self.app
+                        .attachments
+                        .inspect(&selected.target)
+                        .is_ok_and(|info| info.modes.kitty_report_all)
+                }
+                _ => native_report_all,
+            };
             if !client.is_full_app_client()
                 || client.host_keyboard_report_all_active == Some(report_all_keys)
             {
                 continue;
             }
             let Some(writer) = &client.writer else {
+                continue;
+            };
+            let Ok(serialized) =
+                Self::frame_server_message(&ServerMessage::KittyKeyboardReportAll {
+                    enabled: report_all_keys,
+                })
+            else {
                 continue;
             };
             if writer.control.send(serialized.clone()).is_err() {
@@ -3080,7 +3415,21 @@ impl HeadlessServer {
     }
 
     fn retained_pty_update_allowed_by_app_state(&self) -> bool {
-        self.app.state.mode == app::Mode::Terminal
+        !self.clients.values().any(|client| {
+            !client.embedded_app
+                && matches!(
+                    client.presentation.content,
+                    crate::app::managed_view::SelectedContent::Managed(_)
+                )
+        }) && !self.app.state.managed_active()
+            && self
+                .app
+                .state
+                .managed_view
+                .presentation
+                .connect_dialog
+                .is_none()
+            && self.app.state.mode == app::Mode::Terminal
             && self.app.state.popup_pane.is_none()
             && self.app.state.selection.is_none()
             && self.app.state.copy_mode.is_none()
@@ -3170,6 +3519,13 @@ impl HeadlessServer {
     }
 
     fn render_and_stream(&mut self) {
+        self.app.prepare_managed_view(true);
+        if let Some(client) = self
+            .foreground_client_id
+            .and_then(|id| self.clients.get_mut(&id))
+        {
+            client.presentation = self.app.capture_managed_client();
+        }
         let full_started = crate::render_prof::timer();
         let render_targets = render_targets(&self.clients, self.foreground_client_id);
 
@@ -3219,9 +3575,14 @@ impl HeadlessServer {
                     .filter(|_| !embedded_app)
                     .unwrap_or(&self.server_keybindings)
                     .clone();
-                self.app.state.embedded_app = embedded_app;
+                self.app.project_managed_client(
+                    client_id,
+                    &self.clients[&client_id].presentation.clone(),
+                    embedded_app,
+                );
                 apply_keybindings(&mut self.app, &keybindings);
                 self.sync_visible_server_config_diagnostic(uses_local_keybindings);
+                self.app.prepare_managed_view(is_foreground);
             }
             let mut frame = match mode {
                 ClientConnectionMode::App => {
@@ -3304,7 +3665,7 @@ impl HeadlessServer {
             };
             let mut next_graphics_cache = client.graphics_cache.clone();
             let graphics_surface_reset_pending = client.graphics_surface_reset_pending;
-            if is_app_client && cell_size.is_known() {
+            if is_app_client && cell_size.is_known() && !self.app.state.managed_active() {
                 if graphics_surface_reset_pending {
                     frame.graphics = next_graphics_cache.clear_bytes();
                 }
@@ -3323,6 +3684,13 @@ impl HeadlessServer {
                 frame.graphics = next_graphics_cache.clear_bytes();
             }
 
+            let managed_computed = self.app.state.managed_view.computed.clone();
+            let mut rendered_presentation = self.app.capture_managed_client();
+            client.presentation = rendered_presentation.clone();
+            let managed_identity_changed = client.presentation.displayed != managed_computed;
+            if managed_identity_changed {
+                client.render_state.request_repaint();
+            }
             if let Some((saved, keybindings, diagnostic)) = presentation {
                 self.app.state.restore_sidebar_presentation(saved);
                 apply_keybindings(&mut self.app, &keybindings);
@@ -3468,6 +3836,13 @@ impl HeadlessServer {
             let send_started = crate::render_prof::timer();
             match writer.render.try_send(serialized) {
                 Ok(()) => {
+                    if is_app_client {
+                        rendered_presentation.displayed = managed_computed;
+                        client.presentation = rendered_presentation;
+                        if is_foreground {
+                            self.app.state.managed_view.presentation = client.presentation.clone();
+                        }
+                    }
                     client.clear_deferred_render();
                     if commit_graphics_cache {
                         client.graphics_cache = next_graphics_cache;
@@ -4069,6 +4444,11 @@ mod tests {
     #[cfg(unix)]
     #[path = "empty_attachment.rs"]
     mod empty_attachment_tests;
+    #[cfg(unix)]
+    #[path = "input_fence.rs"]
+    mod input_fence_tests;
+    #[path = "managed_view.rs"]
+    mod managed_view_tests;
     #[path = "pane_graphics.rs"]
     mod pane_graphics_tests;
     #[path = "render_limit.rs"]
@@ -4446,6 +4826,8 @@ mod tests {
             should_quit,
             server_event_rx,
             server_event_tx,
+            #[cfg(unix)]
+            input_releases: HashMap::new(),
         }
     }
 
@@ -5383,7 +5765,7 @@ mod tests {
             .configured_sources()
             .is_empty());
         assert!(
-            rendered.contains("▾ Spaces"),
+            rendered.contains("▾ Local *"),
             "rendered frame: {rendered:?}"
         );
         assert!(
@@ -5405,6 +5787,30 @@ mod tests {
         assert_eq!(second.terminal_title.as_deref(), Some("⠙ task"));
         assert_eq!(second.terminal_title_stripped.as_deref(), Some("task"));
         assert_eq!(pane_updated_events(&event_hub), 1);
+
+        server
+            .app
+            .terminal_runtimes
+            .get(&terminal_id)
+            .unwrap()
+            .test_process_pty_bytes(b"\x1b]2;latest remote title\x07");
+        let latest = headless_pane_list(&mut server).pop().unwrap();
+        assert_eq!(
+            latest.terminal_title.as_deref(),
+            Some("latest remote title")
+        );
+        assert_eq!(
+            latest.terminal_title_stripped.as_deref(),
+            Some("latest remote title")
+        );
+        assert_eq!(pane_updated_events(&event_hub), 2);
+        // OSC titles remain API facts, not implicit tab names.
+        assert_eq!(
+            server.app.state.workspaces[0]
+                .tab_display_name(0)
+                .as_deref(),
+            Some("1")
+        );
     }
 
     fn headless_pane_list(server: &mut HeadlessServer) -> Vec<api::schema::PaneInfo> {
@@ -7481,6 +7887,56 @@ next_tab = ""
     }
 
     #[tokio::test]
+    async fn managed_connect_dialog_keeps_host_focus_without_native_focus_or_seen_effects() {
+        use crate::app::managed_view::{ConnectDialog, ManagedAttachmentTarget, SelectedContent};
+        use crate::ui::sidebar::machines::RuntimeId;
+
+        let mut server = test_headless_server();
+        let mut input_rx = install_focused_test_runtime(&mut server, b"\x1b[?1004h");
+        let mut client = test_app_client(Some(false), 1);
+        client.presentation.content = SelectedContent::Managed(ManagedAttachmentTarget {
+            target: api::schema::AttachmentTarget {
+                attachment_id: "no-transport".into(),
+                generation: 1,
+            },
+            runtime: RuntimeId::Remote {
+                endpoint: "fixture".into(),
+                session: "default".into(),
+                incarnation: "owner".into(),
+            },
+        });
+        client.presentation.connect_dialog = Some(ConnectDialog::default());
+        server.clients.insert(1, client);
+        server.foreground_client_id = Some(1);
+        server.sync_foreground_client_state();
+        for workspace in &mut server.app.state.workspaces {
+            for tab in &mut workspace.tabs {
+                for pane in tab.panes.values_mut() {
+                    pane.seen = false;
+                }
+            }
+        }
+        let before = crate::app::test_support::legacy_control_snapshot(&server.app);
+        for (data, focused) in [(b"\x1b[I".as_slice(), true), (b"\x1b[O".as_slice(), false)] {
+            server.handle_server_event(ServerEvent::ClientInput {
+                client_id: 1,
+                data: data.to_vec(),
+            });
+            assert_eq!(server.clients[&1].outer_terminal_focus, Some(focused));
+            assert_eq!(server.app.state.outer_terminal_focus, Some(focused));
+            assert!(server.clients[&1].presentation.connect_dialog.is_some());
+            assert_eq!(
+                before,
+                crate::app::test_support::legacy_control_snapshot(&server.app)
+            );
+            assert!(matches!(
+                input_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn foreground_focus_gained_reaches_pane_with_focus_reporting() {
         let mut server = test_headless_server();
         let mut input_rx = install_focused_test_runtime(&mut server, b"\x1b[?1004h");
@@ -7553,6 +8009,7 @@ next_tab = ""
         ));
     }
 
+    #[cfg(not(unix))]
     #[tokio::test]
     async fn background_client_focus_loss_releases_its_owned_keys() {
         let mut server = test_headless_server();
@@ -7588,6 +8045,124 @@ next_tab = ""
             Bytes::from_static(b"\x1b[106;1:3u")
         );
         assert!(server.app.pressed_terminal_keys.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_client_focus_loss_releases_its_owned_keys() {
+        let mut server = test_headless_server();
+        // A real raw PTY consumes exactly the press and synthetic release. The
+        // child prints their hex bytes, independently of the actor's receipt.
+        // No startup files or user environment, and runtime Drop owns shutdown.
+        let argv: Vec<String> = [
+            "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "TERM=xterm-256color",
+            "/bin/sh", "-c",
+            r"stty raw -echo || exit 1; printf '\033[>15uPTY-READY\r\n'; dd bs=1 count=20 2>/dev/null | od -An -v -tx1; printf '\r\nBYTES-DONE\r\n'; while IFS= read -r line; do :; done",
+        ].into_iter().map(String::from).collect();
+        let (workspace, terminal, runtime) = crate::workspace::Workspace::new_argv_command(
+            std::env::current_dir().unwrap(),
+            24,
+            80,
+            &argv,
+            4096,
+            server.app.state.host_terminal_theme,
+            server.app.event_tx.clone(),
+            server.app.render_notify.clone(),
+            server.app.render_dirty.clone(),
+        )
+        .unwrap();
+        let terminal_id = terminal.id.clone();
+        server.app.state.workspaces = vec![workspace];
+        server
+            .app
+            .state
+            .terminals
+            .insert(terminal_id.clone(), terminal);
+        server
+            .app
+            .terminal_runtimes
+            .insert(terminal_id.clone(), runtime);
+        server.app.state.active = Some(0);
+        server.app.state.mode = app::Mode::Terminal;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let runtime = server.app.terminal_runtimes.get(&terminal_id).unwrap();
+            if runtime.keyboard_protocol().reports_all_keys()
+                && runtime.visible_text().contains("PTY-READY")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "PTY fixture did not become ready"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        server.clients.insert(1, test_app_client(Some(true), 1));
+        server.clients.insert(2, test_app_client(Some(true), 2));
+        server.foreground_client_id = Some(1);
+        server.sync_foreground_client_state();
+        assert!(server.handle_server_event(ServerEvent::ClientInputEvents {
+            client_id: 1,
+            events: vec![crate::protocol::ClientInputEvent::Key {
+                code: crate::protocol::ClientKeyCode::Char('j'),
+                modifiers: 0,
+                kind: crate::protocol::ClientKeyKind::Press,
+            }],
+        }));
+        assert_eq!(server.app.pressed_terminal_keys.len(), 1);
+        // Preserve held ownership while making the source a background client.
+        // Its blur, not foreground promotion, must perform the checked release.
+        server.foreground_client_id = Some(2);
+        server.sync_foreground_client_state();
+        assert_eq!(server.app.pressed_terminal_keys.len(), 1);
+        assert!(!server.handle_server_event(ServerEvent::ClientInputEvents {
+            client_id: 1,
+            events: vec![crate::protocol::ClientInputEvent::FocusLost],
+        }));
+        loop {
+            server.poll_input_releases(Instant::now());
+            if let Some(release) = server.input_releases.get(&1) {
+                assert_ne!(release.completed, Some(false), "physical release failed");
+            } else if server
+                .app
+                .terminal_runtimes
+                .get(&terminal_id)
+                .unwrap()
+                .visible_text()
+                .contains("BYTES-DONE")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "background keyup/receipt did not complete"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let text = server
+            .app
+            .terminal_runtimes
+            .get(&terminal_id)
+            .unwrap()
+            .visible_text();
+        let actual: Vec<_> = text
+            .split_whitespace()
+            .filter(|word| word.len() == 2 && word.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .map(|word| u8::from_str_radix(word, 16).unwrap())
+            .collect();
+        assert_eq!(
+            actual, b"\x1b[106;1:1u\x1b[106;1:3u",
+            "exact PTY bytes: {text}"
+        );
+        assert!(server.app.pressed_terminal_keys.is_empty());
+        assert!(
+            !server.input_releases.contains_key(&1),
+            "receipt must complete successfully"
+        );
+        assert_eq!(server.foreground_client_id, Some(2));
+        assert_eq!(server.app.state.outer_terminal_focus, Some(true));
+        shutdown_test_runtimes(&mut server);
     }
 
     #[tokio::test]

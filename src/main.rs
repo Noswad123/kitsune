@@ -182,6 +182,11 @@ const DEFAULT_CONFIG: &str = r##"# kitsune configuration
 # rename_workspace = "prefix+shift+w"
 # close_workspace = "prefix+shift+d"
 # session_recall = "prefix+shift+s"
+# connect_machine = "prefix+shift+c"
+# Managed content only: one direct modified chord, no timeout. Esc leaves outer
+# controls; pressing the chord again sends that press literally and leaves.
+# ctrl+_ is a legacy alias of ctrl+/ only for this managed reservation.
+# outer_control = "ctrl+/"
 # previous_workspace = "" # optional, unset by default
 # next_workspace = ""     # optional, unset by default
 # previous_agent = ""     # optional, unset by default

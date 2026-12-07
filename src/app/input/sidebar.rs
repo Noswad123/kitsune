@@ -180,8 +180,17 @@ impl AppState {
     }
 
     pub(crate) fn global_menu_labels(&self) -> Vec<&'static str> {
-        let mut labels = vec!["settings", "keybinds", "reload config"];
-        if self.latest_release_notes_available {
+        let mut labels = vec!["keybinds", "reload config"];
+        if !self.managed_active() {
+            labels.insert(0, "settings");
+        }
+        if !self.embedded_app {
+            labels.push("connect machine");
+            if self.managed_active() {
+                labels.extend(["disconnect machine", "return to Local"]);
+            }
+        }
+        if self.latest_release_notes_available && !self.managed_active() {
             labels.push("what's new");
         }
         labels.push("detach");
@@ -1898,6 +1907,7 @@ mod tests {
                 "settings",
                 "keybinds",
                 "reload config",
+                "connect machine",
                 "what's new",
                 "detach"
             ]
@@ -1919,14 +1929,20 @@ mod tests {
 
         assert_eq!(
             app.state.global_menu_labels(),
-            vec!["settings", "keybinds", "reload config", "detach"]
+            vec![
+                "settings",
+                "keybinds",
+                "reload config",
+                "connect machine",
+                "detach"
+            ]
         );
 
         let menu = app.state.global_menu_rect();
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             menu.x + 2,
-            menu.y + 4,
+            menu.y + 5,
         ));
 
         assert!(app.state.detach_requested);
@@ -1945,6 +1961,7 @@ mod tests {
                 "settings",
                 "keybinds",
                 "reload config",
+                "connect machine",
                 "what's new",
                 "detach"
             ]

@@ -1,9 +1,10 @@
 //! App-owned presentation transports. Nothing here owns a pane or persists a connection.
+mod control;
 #[cfg(test)]
 mod tests;
 mod worker;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -22,6 +23,28 @@ const MAX_PENDING_BYTES: usize = 256 * 1024;
 const MAX_PENDING_MESSAGES: usize = 128;
 const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHE_FRAMES: usize = 256;
+const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const STALE_AFTER: Duration = Duration::from_secs(10);
+
+enum OpeningPolicy {
+    Expected(String),
+    Discover,
+}
+
+type Claims = Arc<Mutex<HashMap<String, String>>>;
+
+struct Input {
+    record: Vec<u8>,
+    count: usize,
+    epoch: u64,
+}
+
+struct InputFence {
+    id: String,
+    deadline: Instant,
+    sent: bool,
+    acknowledged: bool,
+}
 
 type Outcome<T> = Result<T, ErrorBody>;
 fn error(code: &str, message: impl Into<String>) -> ErrorBody {
@@ -45,13 +68,71 @@ struct Shared {
     frames: VecDeque<AttachmentFrame>,
     cache_bytes: usize,
     next_cursor: u64,
-    input: VecDeque<(Vec<u8>, usize)>,
+    input: VecDeque<Input>,
+    input_epoch: u64,
+    release: bool,
+    input_gate_closed: bool,
+    accepted_input: bool,
+    fence_supported: bool,
+    fence: Option<InputFence>,
     // Includes the worker's current partially written record, not just the mailbox.
     pending_bytes: usize,
     pending_messages: usize,
     resize: Option<AttachmentGeometry>,
+    runtime: Option<RuntimeDescription>,
+    inventory_revision: u64,
+    inventory_at: Option<Instant>,
+    control_completed: Option<Instant>,
+    inventory_error: Option<ErrorBody>,
+    refreshing: bool,
+    refresh_requested: bool,
+    pending_focus: Option<String>,
+    focus: VecDeque<AttachmentFocusStatus>,
 }
 impl Shared {
+    fn inventory(&self) -> AttachmentInventory {
+        let age = self.inventory_at.map(|at| at.elapsed());
+        AttachmentInventory {
+            target: AttachmentTarget {
+                attachment_id: self.info.attachment_id.clone(),
+                generation: self.info.generation,
+            },
+            revision: self.inventory_revision,
+            runtime: self.runtime.clone(),
+            age_ms: age.map(|age| age.as_millis().min(u64::MAX as u128) as u64),
+            stale: age.is_none_or(|age| age >= STALE_AFTER)
+                || self.info.phase == AttachmentPhase::Closing
+                || matches!(
+                    self.info.phase,
+                    AttachmentPhase::Closed | AttachmentPhase::Failed
+                ),
+            refreshing: self.refreshing || self.refresh_requested,
+            error: self.inventory_error.clone(),
+        }
+    }
+    fn trim_focus(&mut self) {
+        while self
+            .focus
+            .iter()
+            .filter(|s| {
+                !matches!(
+                    s.state,
+                    AttachmentFocusState::Queued | AttachmentFocusState::Running
+                )
+            })
+            .count()
+            > 32
+        {
+            if let Some(index) = self.focus.iter().position(|s| {
+                !matches!(
+                    s.state,
+                    AttachmentFocusState::Queued | AttachmentFocusState::Running
+                )
+            }) {
+                self.focus.remove(index);
+            }
+        }
+    }
     fn revision(&mut self) {
         self.info.status_revision += 1;
     }
@@ -110,9 +191,11 @@ impl Drop for ClosingOnDrop<'_> {
 }
 
 struct Entry {
+    endpoint: Endpoint,
     shared: Arc<Mutex<Shared>>,
     cancel: Arc<AtomicBool>,
     worker: Option<JoinHandle<Outcome<()>>>,
+    control: Option<JoinHandle<()>>,
     terminal_at: Option<Instant>,
 }
 
@@ -121,6 +204,7 @@ pub(crate) struct Manager {
     entries: Vec<Entry>,
     generation: u64,
     wake: Wake,
+    claims: Claims,
     #[cfg(test)]
     ssh_program: Option<std::path::PathBuf>,
 }
@@ -135,6 +219,7 @@ impl Manager {
             entries: Vec::new(),
             generation: 0,
             wake: Wake { dirty, notify },
+            claims: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             ssh_program: None,
         }
@@ -146,8 +231,6 @@ impl Manager {
     }
 
     pub(crate) fn open(&mut self, params: AttachmentOpenParams) -> Outcome<AttachmentInfo> {
-        self.poll();
-        let requested = geometry(params.cols, params.rows)?;
         let expected = &params.expected_incarnation;
         if expected.is_empty() || expected.len() > 256 || expected.chars().any(char::is_control) {
             return Err(error(
@@ -161,25 +244,49 @@ impl Manager {
                 "cannot attach this runtime to itself",
             ));
         }
+        let policy = OpeningPolicy::Expected(expected.clone());
+        self.start(params, policy)
+    }
+
+    pub(crate) fn connect(&mut self, params: AttachmentConnectParams) -> Outcome<AttachmentInfo> {
+        self.start(
+            AttachmentOpenParams {
+                target: params.target,
+                session: params.session,
+                binary: params.binary,
+                expected_incarnation: String::new(),
+                cols: params.cols,
+                rows: params.rows,
+            },
+            OpeningPolicy::Discover,
+        )
+    }
+
+    fn start(
+        &mut self,
+        params: AttachmentOpenParams,
+        policy: OpeningPolicy,
+    ) -> Outcome<AttachmentInfo> {
+        self.poll();
+        let requested = geometry(params.cols, params.rows)?;
         let endpoint = Endpoint::new(
             params.target.clone(),
             params.session.clone(),
             params.binary.clone(),
         )
         .map_err(|e| error(e.code, e.message))?;
-        #[cfg(test)]
-        let endpoint = if let Some(program) = &self.ssh_program {
-            endpoint.with_ssh_program(program.clone())
-        } else {
-            endpoint
-        };
-        if self.entries.iter().any(|entry| {
-            entry.worker.is_some() && lock(&entry.shared).info.expected_incarnation == *expected
-        }) {
-            return Err(error(
-                "attachment_already_open",
-                "an attachment to this expected owner is already active",
-            ));
+        if let OpeningPolicy::Expected(owner) = &policy {
+            if self
+                .claims
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(owner)
+            {
+                return Err(error(
+                    "attachment_already_open",
+                    "an attachment to this owner is already active",
+                ));
+            }
         }
         if self
             .entries
@@ -193,6 +300,15 @@ impl Manager {
                 "at most four opening, active or closing workers are allowed",
             ));
         }
+        // Unit tests must never fall back to the user's SSH executable, including
+        // auxiliary commands created long after opening discovery.
+        #[cfg(test)]
+        let endpoint = endpoint.with_ssh_program(self.ssh_program.clone().ok_or_else(|| {
+            error(
+                "attachment_test_transport",
+                "test requires an injected SSH program",
+            )
+        })?);
         self.generation = self
             .generation
             .checked_add(1)
@@ -204,6 +320,7 @@ impl Manager {
             status_revision: 1,
             target: params.target.clone(),
             session: params.session.clone(),
+            binary: params.binary.clone(),
             expected_incarnation: params.expected_incarnation.clone(),
             discovered_incarnation: None,
             requested_geometry: requested,
@@ -220,28 +337,90 @@ impl Manager {
             cache_bytes: 0,
             next_cursor: 1,
             input: VecDeque::new(),
+            input_epoch: 0,
+            release: false,
+            input_gate_closed: false,
+            accepted_input: false,
+            fence_supported: false,
+            fence: None,
             pending_bytes: 0,
             pending_messages: 0,
             resize: None,
+            runtime: None,
+            inventory_revision: 0,
+            inventory_at: None,
+            control_completed: None,
+            inventory_error: None,
+            refreshing: true,
+            refresh_requested: false,
+            pending_focus: None,
+            focus: VecDeque::new(),
         }));
+        if let OpeningPolicy::Expected(owner) = &policy {
+            claim(&self.claims, owner, &info.attachment_id)?;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_shared = shared.clone();
         let worker_cancel = cancel.clone();
         let wake = self.wake.clone();
-        let handle = std::thread::Builder::new()
+        let worker_endpoint = endpoint.clone();
+        let claims = self.claims.clone();
+        let parent = self.parent_incarnation.clone();
+        let spawned = std::thread::Builder::new()
             .name("attachment".into())
             .spawn(move || {
-                let outcome = worker::run(endpoint, params, worker_shared, &worker_cancel, &wake);
+                let outcome = worker::run(
+                    worker_endpoint,
+                    params,
+                    policy,
+                    &parent,
+                    &claims,
+                    worker_shared.clone(),
+                    &worker_cancel,
+                    &wake,
+                );
+                lock(&worker_shared).phase(AttachmentPhase::Closing);
+                worker_cancel.store(true, Ordering::Release);
                 wake.signal();
                 outcome
-            })
-            .map_err(|e| error("attachment_spawn_failed", e.to_string()))?;
-        self.entries.push(Entry {
-            shared,
-            cancel,
+            });
+        let handle = match spawned {
+            Ok(handle) => handle,
+            Err(e) => {
+                release_claims(&self.claims, &info.attachment_id);
+                return Err(error("attachment_spawn_failed", e.to_string()));
+            }
+        };
+        let control_shared = shared.clone();
+        let control_cancel = cancel.clone();
+        let mut entry = Entry {
+            endpoint,
+            shared: shared.clone(),
+            cancel: cancel.clone(),
             worker: Some(handle),
+            control: None,
             terminal_at: None,
-        });
+        };
+        let control_endpoint = entry.endpoint.clone();
+        let control_wake = self.wake.clone();
+        let control = std::thread::Builder::new()
+            .name("attachment-control".into())
+            .spawn(move || {
+                control::run(
+                    control_endpoint,
+                    control_shared,
+                    &control_cancel,
+                    &control_wake,
+                )
+            });
+        if let Err(e) = &control {
+            cancel.store(true, Ordering::Release);
+            let mut state = lock(&shared);
+            state.info.error = Some(error("attachment_spawn_failed", e.to_string()));
+            state.phase(AttachmentPhase::Closing);
+        }
+        entry.control = control.ok();
+        self.entries.push(entry);
         // Always return the allocated Opening receipt, even if discovery completed immediately.
         Ok(info)
     }
@@ -273,6 +452,179 @@ impl Manager {
             .iter()
             .map(|entry| lock(&entry.shared).info.clone())
             .collect()
+    }
+    pub(crate) fn inventory(&self, target: &AttachmentTarget) -> Outcome<AttachmentInventory> {
+        Ok(lock(&self.entry(&target.attachment_id, target.generation)?.shared).inventory())
+    }
+
+    pub(crate) fn refresh(&self, target: &AttachmentTarget) -> Outcome<AttachmentInventory> {
+        let entry = self.entry(&target.attachment_id, target.generation)?;
+        let mut state = lock(&entry.shared);
+        if entry.cancel.load(Ordering::Acquire) || entry.worker.is_none() {
+            return Err(error(
+                "attachment_not_active",
+                "attachment is closing or terminal",
+            ));
+        }
+        if !state.refreshing {
+            state.refresh_requested = true;
+        }
+        Ok(state.inventory())
+    }
+
+    pub(crate) fn focus(&self, params: AttachmentFocusParams) -> Outcome<AttachmentOperationRef> {
+        let entry = self.entry(&params.target.attachment_id, params.target.generation)?;
+        let mut state = lock(&entry.shared);
+        if entry.cancel.load(Ordering::Acquire)
+            || state.info.phase != AttachmentPhase::Ready
+            || state
+                .inventory_at
+                .is_none_or(|at| at.elapsed() >= STALE_AFTER)
+            || state.inventory_error.is_some()
+            || params.expected_incarnation != state.info.expected_incarnation
+            || state.runtime.as_ref().is_none_or(|runtime| {
+                runtime.incarnation != params.expected_incarnation
+                    || runtime.session != state.info.session
+                    || runtime
+                        .workspaces
+                        .iter()
+                        .filter(|ws| ws.workspace_id == params.workspace_id)
+                        .count()
+                        != 1
+            })
+        {
+            return Err(error(
+                "attachment_focus_fence",
+                "focus requires a fresh unique workspace in the bound owner inventory",
+            ));
+        }
+        if !super::attachment_protocol::valid_token(&params.workspace_id) {
+            return Err(error(
+                "invalid_workspace_id",
+                "workspace ID must be a bounded nonempty token",
+            ));
+        }
+        if !state.fence_supported && state.accepted_input {
+            return Err(error(
+                "attachment_unsupported",
+                "focus after input requires attachment_input_fence version 1; upgrade and reconnect",
+            ));
+        }
+        // This lock also orders admission against the worker's first record byte.
+        // A partially written record is preserved and must precede the remote ACK.
+        if !state.input_gate_closed {
+            let epoch = state
+                .input_epoch
+                .checked_add(1)
+                .ok_or_else(|| error("attachment_input_limit", "input epoch exhausted"))?;
+            state.input_gate_closed = true;
+            state.input_epoch = epoch;
+            while let Some(input) = state.input.pop_front() {
+                state.pending_bytes -= input.count;
+                state.pending_messages -= 1;
+            }
+            if state.fence_supported {
+                state.fence = Some(InputFence {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    deadline: Instant::now() + Duration::from_secs(10),
+                    sent: false,
+                    acknowledged: false,
+                });
+            }
+        }
+        if let Some(previous) = state.pending_focus.take() {
+            if let Some(status) = state
+                .focus
+                .iter_mut()
+                .find(|s| s.operation.operation_id == previous)
+            {
+                status.state = AttachmentFocusState::Superseded;
+            }
+        }
+        let operation = AttachmentOperationRef {
+            target: params.target,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+        };
+        state.pending_focus = Some(operation.operation_id.clone());
+        state.focus.push_back(AttachmentFocusStatus {
+            operation: operation.clone(),
+            expected_incarnation: params.expected_incarnation,
+            workspace_id: params.workspace_id,
+            state: AttachmentFocusState::Queued,
+            error: None,
+        });
+        state.trim_focus();
+        Ok(operation)
+    }
+
+    pub(crate) fn focus_status(
+        &self,
+        operation: &AttachmentOperationRef,
+    ) -> Outcome<AttachmentFocusStatus> {
+        let entry = self.entry(&operation.target.attachment_id, operation.target.generation)?;
+        let state = lock(&entry.shared);
+        state
+            .focus
+            .iter()
+            .find(|status| status.operation == *operation)
+            .cloned()
+            .ok_or_else(|| {
+                error(
+                    "attachment_operation_not_found",
+                    "operation is unknown or no longer retained",
+                )
+            })
+    }
+
+    pub(crate) fn paste(&self, target: &AttachmentTarget, text: &str) -> Outcome<ResponseResult> {
+        if text.len() > super::attachment_protocol::MAX_INPUT_BYTES {
+            return Err(error(
+                "attachment_input_limit",
+                "paste exceeds 65536 UTF-8 bytes; nothing accepted",
+            ));
+        }
+        let entry = self.entry(&target.attachment_id, target.generation)?;
+        let record = worker::encode(super::attachment_protocol::InputMessage::Paste {
+            data_base64: STANDARD.encode(text.as_bytes()),
+        })?;
+        let mut state = lock(&entry.shared);
+        require_control(&state)?;
+        require_input_gate(&state)?;
+        if state.pending_bytes + text.len() > MAX_PENDING_BYTES
+            || state.pending_messages >= MAX_PENDING_MESSAGES
+        {
+            return Err(error(
+                "attachment_backpressure",
+                "bounded local input queue is full; nothing accepted",
+            ));
+        }
+        let epoch = state.input_epoch;
+        state.input.push_back(Input {
+            record,
+            count: text.len(),
+            epoch,
+        });
+        state.pending_bytes += text.len();
+        state.pending_messages += 1;
+        state.accepted_input = true;
+        Ok(written(target, text.len()))
+    }
+
+    pub(crate) fn release_input(&self, target: &AttachmentTarget) -> Outcome<ResponseResult> {
+        let entry = self.entry(&target.attachment_id, target.generation)?;
+        let mut state = lock(&entry.shared);
+        require_control(&state)?;
+        state.input_epoch = state
+            .input_epoch
+            .checked_add(1)
+            .ok_or_else(|| error("attachment_input_limit", "input epoch exhausted"))?;
+        while let Some(input) = state.input.pop_front() {
+            state.pending_bytes -= input.count;
+            state.pending_messages -= 1;
+        }
+        // Reserved, coalesced slot cannot be blocked by a full input mailbox.
+        state.release = true;
+        Ok(written(target, 0))
     }
     pub(crate) fn close(&self, target: &AttachmentTarget) -> Outcome<AttachmentInfo> {
         let entry = self.entry(&target.attachment_id, target.generation)?;
@@ -317,6 +669,7 @@ impl Manager {
                 "input requires a ready full-frame replay chain",
             ));
         }
+        require_input_gate(&state)?;
         if state.pending_bytes + count > MAX_PENDING_BYTES
             || state.pending_messages >= MAX_PENDING_MESSAGES
         {
@@ -327,7 +680,13 @@ impl Manager {
         }
         state.pending_bytes += count;
         state.pending_messages += 1;
-        state.input.push_back((record, count));
+        state.accepted_input = true;
+        let epoch = state.input_epoch;
+        state.input.push_back(Input {
+            record,
+            count,
+            epoch,
+        });
         Ok(ResponseResult::AttachmentWritten {
             attachment_id: params.attachment_id,
             generation: params.generation,
@@ -408,6 +767,25 @@ impl Manager {
         let now = Instant::now();
         for entry in &mut self.entries {
             if entry.worker.as_ref().is_some_and(JoinHandle::is_finished) {
+                entry.cancel.store(true, Ordering::Release);
+                lock(&entry.shared).phase(AttachmentPhase::Closing);
+            }
+            if entry.control.as_ref().is_some_and(JoinHandle::is_finished)
+                && !entry.cancel.swap(true, Ordering::AcqRel)
+            {
+                let mut state = lock(&entry.shared);
+                state.info.error = Some(error(
+                    "attachment_control_failed",
+                    "control worker ended unexpectedly",
+                ));
+                state.phase(AttachmentPhase::Closing);
+            }
+            if entry.worker.as_ref().is_some_and(JoinHandle::is_finished)
+                && entry.control.as_ref().is_none_or(JoinHandle::is_finished)
+            {
+                if let Some(control) = entry.control.take() {
+                    let _ = control.join();
+                }
                 let Some(handle) = entry.worker.take() else {
                     continue;
                 };
@@ -423,17 +801,39 @@ impl Manager {
                 state.pending_bytes = 0;
                 state.pending_messages = 0;
                 state.resize = None;
+                state.release = false;
+                state.refreshing = false;
+                state.refresh_requested = false;
+                state.pending_focus = None;
+                for status in &mut state.focus {
+                    if matches!(
+                        status.state,
+                        AttachmentFocusState::Queued | AttachmentFocusState::Running
+                    ) {
+                        status.state = AttachmentFocusState::Failed;
+                        status.error =
+                            Some(error("attachment_closed", "attachment control cancelled"));
+                    }
+                }
+                state.trim_focus();
                 match outcome {
                     Ok(()) => {
-                        state.info.phase = AttachmentPhase::Closed;
-                        state.info.error = None;
+                        state.info.phase = if state.info.error.is_some() {
+                            AttachmentPhase::Failed
+                        } else {
+                            AttachmentPhase::Closed
+                        };
                     }
                     Err(e) => {
                         state.info.phase = AttachmentPhase::Failed;
+                        if state.inventory_error.is_none() {
+                            state.inventory_error = Some(e.clone());
+                        }
                         state.info.error = Some(e);
                     }
                 }
                 state.revision();
+                release_claims(&self.claims, &state.info.attachment_id);
                 entry.terminal_at = Some(now);
             }
         }
@@ -471,15 +871,76 @@ impl Manager {
             .min()
     }
 }
+
+fn require_control(state: &Shared) -> Outcome<()> {
+    if state
+        .runtime
+        .as_ref()
+        .and_then(|r| r.attachment_control.as_ref())
+        .is_none_or(|cap| cap.version != ATTACHMENT_CONTROL_VERSION)
+    {
+        return Err(error(
+            "attachment_unsupported",
+            "peer requires attachment_control version 1",
+        ));
+    }
+    if state.info.phase != AttachmentPhase::Ready {
+        return Err(error(
+            "attachment_not_ready",
+            "input requires a ready attachment",
+        ));
+    }
+    Ok(())
+}
+
+fn require_input_gate(state: &Shared) -> Outcome<()> {
+    if state.input_gate_closed {
+        return Err(error(
+            "attachment_input_fenced",
+            "input is closed during checked focus",
+        ));
+    }
+    Ok(())
+}
+
+fn written(target: &AttachmentTarget, count: usize) -> ResponseResult {
+    ResponseResult::AttachmentWritten {
+        attachment_id: target.attachment_id.clone(),
+        generation: target.generation,
+        accepted_bytes: count as u32,
+    }
+}
 impl Drop for Manager {
     fn drop(&mut self) {
         for entry in &self.entries {
             entry.cancel.store(true, Ordering::Release);
         }
         for entry in &mut self.entries {
+            if let Some(handle) = entry.control.take() {
+                let _ = handle.join();
+            }
             if let Some(handle) = entry.worker.take() {
                 let _ = handle.join();
             }
         }
     }
+}
+
+fn claim(claims: &Claims, owner: &str, id: &str) -> Outcome<()> {
+    let mut claims = claims.lock().unwrap_or_else(|p| p.into_inner());
+    if claims.get(owner).is_some_and(|existing| existing != id) {
+        return Err(error(
+            "attachment_already_open",
+            "an attachment to this owner is already active",
+        ));
+    }
+    claims.insert(owner.to_owned(), id.to_owned());
+    Ok(())
+}
+
+fn release_claims(claims: &Claims, id: &str) {
+    claims
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|_, claimed| claimed != id);
 }

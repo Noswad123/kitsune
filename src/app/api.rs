@@ -626,6 +626,13 @@ impl App {
             }
             Method::SessionSnapshot(_) => return self.handle_session_snapshot(request.id),
             method @ (Method::AttachmentOpen(_)
+            | Method::AttachmentConnect(_)
+            | Method::AttachmentInventory(_)
+            | Method::AttachmentRefresh(_)
+            | Method::AttachmentFocus(_)
+            | Method::AttachmentFocusStatus(_)
+            | Method::AttachmentPaste(_)
+            | Method::AttachmentReleaseInput(_)
             | Method::AttachmentList(_)
             | Method::AttachmentInspect(_)
             | Method::AttachmentRead(_)

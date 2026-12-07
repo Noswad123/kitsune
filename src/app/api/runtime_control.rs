@@ -11,6 +11,19 @@ use super::responses::{encode_error, encode_success};
 impl App {
     pub(super) fn handle_runtime_describe(&self, id: String) -> String {
         let runtime = RuntimeDescription {
+            #[cfg(unix)]
+            attachment_input_fence: (self.state.embedded_attachment_available
+                && crate::platform::capabilities().attachment_stream)
+                .then_some(crate::api::schema::AttachmentInputFenceDescriptor {
+                    version: crate::api::schema::ATTACHMENT_INPUT_FENCE_VERSION,
+                }),
+            #[cfg(not(unix))]
+            attachment_input_fence: None,
+            attachment_control: (self.state.embedded_attachment_available
+                && crate::platform::capabilities().attachment_stream)
+                .then_some(crate::api::schema::AttachmentControlDescriptor {
+                    version: crate::api::schema::ATTACHMENT_CONTROL_VERSION,
+                }),
             attachment_stream: (self.state.embedded_attachment_available
                 && crate::platform::capabilities().attachment_stream)
                 .then_some(AttachmentStreamDescriptor {

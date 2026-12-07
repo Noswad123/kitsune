@@ -38,6 +38,15 @@ pub struct ErrorBody {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseResult {
+    AttachmentInventory {
+        inventory: super::AttachmentInventory,
+    },
+    AttachmentFocusOperation {
+        operation: super::AttachmentOperationRef,
+    },
+    AttachmentFocusStatus {
+        status: super::AttachmentFocusStatus,
+    },
     AttachmentInfo {
         attachment: super::AttachmentInfo,
     },

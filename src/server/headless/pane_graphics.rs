@@ -65,6 +65,24 @@ impl HeadlessServer {
     }
 
     pub(super) fn render_retained_graphics_update_and_stream(&mut self) -> RetainedGraphicsOutcome {
+        if self.app.state.managed_active()
+            || self
+                .app
+                .state
+                .managed_view
+                .presentation
+                .connect_dialog
+                .is_some()
+            || self.clients.values().any(|client| {
+                !client.embedded_app
+                    && matches!(
+                        client.presentation.content,
+                        crate::app::managed_view::SelectedContent::Managed(_)
+                    )
+            })
+        {
+            return RetainedGraphicsOutcome::Fallback;
+        }
         crate::render_prof::event("retained_graphics.attempt");
         if self.app.full_redraw_pending {
             crate::render_prof::event("retained_graphics_fallback.full_redraw_pending");

@@ -295,11 +295,18 @@ pub(crate) enum ServerEvent {
         writer: ClientWriter,
     },
     /// A client sent an input message.
-    ClientInput { client_id: u64, data: Vec<u8> },
+    ClientInput {
+        client_id: u64,
+        data: Vec<u8>,
+    },
     /// A client sent structured input events.
     ClientInputEvents {
         client_id: u64,
         events: Vec<crate::protocol::ClientInputEvent>,
+    },
+    ClientInputFence {
+        client_id: u64,
+        id: String,
     },
     /// A fully decoded interactive paste exceeded the text-input limit.
     ClientPasteRejected {
@@ -320,7 +327,10 @@ pub(crate) enum ServerEvent {
         takeover: bool,
     },
     /// A client requested read-only observation of one terminal.
-    ClientObserveTerminal { client_id: u64, target: String },
+    ClientObserveTerminal {
+        client_id: u64,
+        target: String,
+    },
     /// A client requested writable control of one terminal.
     ClientControlTerminal {
         client_id: u64,
@@ -346,11 +356,17 @@ pub(crate) enum ServerEvent {
         cell_height_px: u32,
     },
     /// A client detached gracefully.
-    ClientDetach { client_id: u64 },
+    ClientDetach {
+        client_id: u64,
+    },
     /// A client connection was lost.
-    ClientDisconnected { client_id: u64 },
+    ClientDisconnected {
+        client_id: u64,
+    },
     /// A client writer drained its render slot and can accept another render.
-    ClientWriterDrained { client_id: u64 },
+    ClientWriterDrained {
+        client_id: u64,
+    },
     /// Ctrl+C or external shutdown signal received.
     QuitSignal,
 }
@@ -818,6 +834,14 @@ fn client_read_loop(
                     cell_width_px,
                     cell_height_px,
                 }
+            }
+            ClientMessage::InputFence { id } => {
+                if !crate::remote::attachment_protocol::valid_token(&id) {
+                    let _ = server_event_tx
+                        .blocking_send(ServerEvent::ClientDisconnected { client_id });
+                    break;
+                }
+                ServerEvent::ClientInputFence { client_id, id }
             }
             ClientMessage::Detach => ServerEvent::ClientDetach { client_id },
             ClientMessage::AttachTerminal {
@@ -1832,6 +1856,43 @@ new_tab = "ctrl+notakey"
             .join()
             .expect("read thread join")
             .expect("read thread result");
+    }
+
+    #[test]
+    fn input_fence_uses_the_same_ordered_event_queue_as_prior_paste_and_later_input() {
+        let (mut client_stream, server_stream, _path) = local_stream_pair("client-input-fence");
+        let (server_event_tx, mut events) = mpsc::channel(8);
+        let should_quit = Arc::new(AtomicBool::new(false));
+        let read_quit = should_quit.clone();
+        let reader = std::thread::spawn(move || {
+            client_read_loop(server_stream, 7, &server_event_tx, &read_quit)
+        });
+        for message in [
+            ClientMessage::InputEvents {
+                events: vec![ClientInputEvent::Paste {
+                    text: "old paste".into(),
+                }],
+            },
+            ClientMessage::InputFence { id: "f".into() },
+            ClientMessage::Input {
+                data: b"later".to_vec(),
+            },
+        ] {
+            protocol::write_message(&mut client_stream, &message).unwrap();
+        }
+        assert!(matches!(
+            events.blocking_recv().unwrap(),
+            ServerEvent::ClientInputEvents { client_id: 7, .. }
+        ));
+        assert!(
+            matches!(events.blocking_recv().unwrap(), ServerEvent::ClientInputFence { client_id: 7, id } if id == "f")
+        );
+        assert!(
+            matches!(events.blocking_recv().unwrap(), ServerEvent::ClientInput { client_id: 7, data } if data == b"later")
+        );
+        drop(client_stream);
+        should_quit.store(true, Ordering::Release);
+        reader.join().unwrap().unwrap();
     }
 
     #[test]

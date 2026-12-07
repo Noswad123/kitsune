@@ -181,6 +181,27 @@ pub(super) fn response(
                     "remote runtime-control contract version 1 is required",
                 ));
             }
+            if description
+                .attachment_input_fence
+                .as_ref()
+                .is_some_and(|cap| cap.version == 1)
+                && (description
+                    .attachment_control
+                    .as_ref()
+                    .is_none_or(|cap| cap.version != 1)
+                    || description
+                        .attachment_stream
+                        .as_ref()
+                        .is_none_or(|cap| cap.version != 1)
+                    || description
+                        .embedded_attachment
+                        .as_ref()
+                        .is_none_or(|cap| cap.version != 1))
+            {
+                return Err(invalid(
+                    "input fence requires embedded, stream and control contracts",
+                ));
+            }
             if description.session != endpoint.session
                 || !token(&description.incarnation)
                 || !token(&description.version)

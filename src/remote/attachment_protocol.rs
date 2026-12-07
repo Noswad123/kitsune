@@ -49,6 +49,9 @@ pub(crate) enum OutputMessage {
         code: String,
         message: String,
     },
+    InputFenceAck {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,9 +65,12 @@ pub(crate) struct InputRecord {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum InputMessage {
     Input { data_base64: String },
+    Paste { data_base64: String },
+    ReleaseInput {},
     Resize { cols: u16, rows: u16 },
     Detach {},
     Ping {},
+    InputFence { id: String },
 }
 
 fn invalid() -> io::Error {
@@ -226,6 +232,7 @@ pub(crate) fn decode_output(bytes: &[u8]) -> io::Result<OutputRecord> {
             } => valid_geometry(*cols, *rows) && payload(data_base64, MAX_FRAME_BYTES),
             OutputMessage::Error { code, message } => valid_token(code) && message.len() <= 4096,
             OutputMessage::Closed { reason } => reason.len() <= 4096,
+            OutputMessage::InputFenceAck { id } => valid_token(id),
             _ => true,
         };
     if valid {
@@ -240,7 +247,14 @@ pub(crate) fn decode_input(bytes: &[u8]) -> io::Result<InputRecord> {
     let valid = r.version == VERSION
         && match &r.message {
             InputMessage::Input { data_base64 } => payload(data_base64, MAX_INPUT_BYTES),
+            InputMessage::Paste { data_base64 } => {
+                payload(data_base64, MAX_INPUT_BYTES)
+                    && STANDARD
+                        .decode(data_base64)
+                        .is_ok_and(|b| String::from_utf8(b).is_ok())
+            }
             InputMessage::Resize { cols, rows } => valid_geometry(*cols, *rows),
+            InputMessage::InputFence { id } => valid_token(id),
             _ => true,
         };
     if valid {
@@ -266,6 +280,41 @@ pub(crate) fn encode_input(r: &InputRecord) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fence_records_are_additive_v1_and_require_bounded_ids() {
+        let input = InputRecord {
+            version: VERSION,
+            message: InputMessage::InputFence {
+                id: "fence-1".into(),
+            },
+        };
+        assert_eq!(
+            encode_input(&input).unwrap(),
+            b"{\"version\":1,\"type\":\"input_fence\",\"id\":\"fence-1\"}\n"
+        );
+        let output = OutputRecord {
+            version: VERSION,
+            message: OutputMessage::InputFenceAck {
+                id: "fence-1".into(),
+            },
+        };
+        assert_eq!(
+            decode_output(&encode_output(&output).unwrap()).unwrap(),
+            output
+        );
+        for id in ["".to_owned(), "x".repeat(257), "bad\n".to_owned()] {
+            assert!(encode_input(&InputRecord {
+                version: VERSION,
+                message: InputMessage::InputFence { id: id.clone() }
+            })
+            .is_err());
+            assert!(encode_output(&OutputRecord {
+                version: VERSION,
+                message: OutputMessage::InputFenceAck { id }
+            })
+            .is_err());
+        }
+    }
     #[test]
     fn strict_framing_and_additive_fields() {
         for bytes in [
@@ -309,6 +358,43 @@ mod tests {
             vec!["0"; 513].join(",")
         );
         assert!(decode_input(b.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn structured_paste_requires_bounded_utf8_and_never_interprets_chords() {
+        for text in [
+            "",
+            "\u{00e9}\u{001f}\u{001b}[200~ctrl+/",
+            &"x".repeat(MAX_INPUT_BYTES),
+        ] {
+            let record = InputRecord {
+                version: VERSION,
+                message: InputMessage::Paste {
+                    data_base64: STANDARD.encode(text.as_bytes()),
+                },
+            };
+            assert_eq!(
+                decode_input(&encode_input(&record).unwrap()).unwrap(),
+                record
+            );
+        }
+        for data in [vec![255], vec![b'x'; MAX_INPUT_BYTES + 1]] {
+            assert!(encode_input(&InputRecord {
+                version: VERSION,
+                message: InputMessage::Paste {
+                    data_base64: STANDARD.encode(data)
+                }
+            })
+            .is_err());
+        }
+        let release = InputRecord {
+            version: VERSION,
+            message: InputMessage::ReleaseInput {},
+        };
+        assert_eq!(
+            decode_input(&encode_input(&release).unwrap()).unwrap(),
+            release
+        );
     }
 
     #[test]

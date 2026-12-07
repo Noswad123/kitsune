@@ -95,6 +95,7 @@ fn synthetic(manager: &mut Manager) -> AttachmentInfo {
         target: "fixture".into(),
         session: "remote".into(),
         expected_incarnation: "owner".into(),
+        binary: "kitsune".into(),
         discovered_incarnation: Some("owner".into()),
         requested_geometry: AttachmentGeometry { cols: 80, rows: 24 },
         observed_geometry: Some(AttachmentGeometry { cols: 80, rows: 24 }),
@@ -124,22 +125,142 @@ fn synthetic(manager: &mut Manager) -> AttachmentInfo {
     ]
     .into_iter()
     .collect();
+    claim(
+        &manager.claims,
+        &info.expected_incarnation,
+        &info.attachment_id,
+    )
+    .unwrap();
     manager.entries.push(Entry {
+        endpoint: Endpoint::new("fixture".into(), "remote".into(), "kitsune".into()).unwrap(),
         shared: Arc::new(Mutex::new(Shared {
             info: info.clone(),
             frames,
             cache_bytes: 2048,
             next_cursor: 12,
             input: VecDeque::new(),
+            input_epoch: 0,
+            release: false,
+            input_gate_closed: false,
+            accepted_input: false,
+            fence_supported: false,
+            fence: None,
             pending_bytes: 0,
             pending_messages: 0,
             resize: None,
+            runtime: None,
+            inventory_revision: 0,
+            inventory_at: None,
+            control_completed: None,
+            inventory_error: None,
+            refreshing: false,
+            refresh_requested: false,
+            pending_focus: None,
+            focus: VecDeque::new(),
         })),
         cancel: Arc::new(AtomicBool::new(false)),
         worker: None,
+        control: None,
         terminal_at: None,
     });
     info
+}
+
+#[test]
+fn release_discards_only_unsent_old_epoch_and_keeps_partial_budget_and_framing() {
+    let mut manager = manager();
+    synthetic(&mut manager);
+    let mut state = lock(&manager.entries[0].shared);
+    state.input_epoch = 2;
+    state.release = true;
+    state.pending_bytes = 5;
+    state.pending_messages = 1;
+    let mut unsent = Some((vec![1, 2, 3], 0, Some((5, 1))));
+    worker::discard_unsent(&mut unsent, &mut state);
+    assert!(unsent.is_none());
+    assert_eq!((state.pending_bytes, state.pending_messages), (0, 0));
+    state.pending_bytes = 5;
+    state.pending_messages = 1;
+    let mut partial = Some((vec![1, 2, 3], 1, Some((5, 1))));
+    worker::discard_unsent(&mut partial, &mut state);
+    assert_eq!(partial.as_ref().unwrap().1, 1);
+    assert_eq!((state.pending_bytes, state.pending_messages), (5, 1));
+    assert!(state.release);
+}
+
+#[test]
+fn focus_history_retains_only_32_terminal_statuses_and_latest_pending() {
+    let mut manager = manager();
+    let info = synthetic(&mut manager);
+    {
+        let mut state = lock(&manager.entries[0].shared);
+        state.runtime = Some(
+            serde_json::from_value(serde_json::json!({
+                "runtime_control":{"version":1}, "incarnation":"owner", "session":"remote",
+                "version":"fixture", "protocol":1, "focused_workspace_id":null,
+                "workspaces":[{"workspace_id":"w1", "label":"one"}]
+            }))
+            .unwrap(),
+        );
+        state.inventory_at = Some(Instant::now());
+    }
+    let mut operations = Vec::new();
+    for _ in 0..40 {
+        operations.push(
+            manager
+                .focus(AttachmentFocusParams {
+                    target: target(&info),
+                    expected_incarnation: "owner".into(),
+                    workspace_id: "w1".into(),
+                })
+                .unwrap(),
+        );
+    }
+    let state = lock(&manager.entries[0].shared);
+    assert_eq!(state.focus.len(), 33);
+    assert_eq!(
+        state
+            .focus
+            .iter()
+            .filter(|s| s.state == AttachmentFocusState::Superseded)
+            .count(),
+        32
+    );
+    drop(state);
+    assert_eq!(
+        manager.focus_status(&operations[0]).unwrap_err().code,
+        "attachment_operation_not_found"
+    );
+    assert_eq!(
+        manager
+            .focus_status(operations.last().unwrap())
+            .unwrap()
+            .state,
+        AttachmentFocusState::Queued
+    );
+}
+
+#[test]
+fn old_attachment_info_defaults_binary_and_control_requires_an_injected_transport() {
+    let mut manager = manager();
+    let info = synthetic(&mut manager);
+    let mut encoded = serde_json::to_value(&info).unwrap();
+    encoded.as_object_mut().unwrap().remove("binary");
+    let decoded: AttachmentInfo = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded.binary, "kitsune");
+    assert_eq!(
+        manager
+            .connect(AttachmentConnectParams {
+                target: "must-not-reach-ssh".into(),
+                session: "remote".into(),
+                binary: "kitsune".into(),
+                cols: 80,
+                rows: 24,
+            })
+            .unwrap_err()
+            .code,
+        "attachment_test_transport"
+    );
 }
 
 #[test]
@@ -519,11 +640,13 @@ mod processes {
     impl Fixture {
         fn new() -> Self {
             // The validation owner must supply a verified disk-backed TMPDIR.
-            let parent = std::env::var_os("TMPDIR")
-                .expect("supply disk-backed TMPDIR for attachment fixtures");
+            assert!(
+                std::env::var_os("TMPDIR").is_some(),
+                "supply disk-backed TMPDIR for attachment fixtures"
+            );
+            let id = uuid::Uuid::new_v4().simple().to_string();
             let mut fixture = Self {
-                root: std::path::PathBuf::from(parent)
-                    .join(format!("attachment-{}", uuid::Uuid::new_v4())),
+                root: std::env::temp_dir().join(format!("a{}", &id[..8])),
                 created: false,
             };
             std::fs::create_dir(&fixture.root).unwrap();
@@ -719,6 +842,112 @@ mod processes {
     }
 
     #[test]
+    fn all_new_neutral_api_operations_work_without_workspace_and_reject_stale_binding() {
+        let fixture = Fixture::new();
+        let mut app = app_from_state(AppState::test_new());
+        fixture.install(&mut app.attachments);
+        let response = call(
+            &mut app,
+            Method::AttachmentConnect(connect_params("focus-block")),
+        );
+        let info: AttachmentInfo =
+            serde_json::from_value(response["result"]["attachment"].clone()).unwrap();
+        assert_eq!(info.phase, AttachmentPhase::Opening);
+        let target = target(&info);
+        wait(&mut app.attachments, &target, AttachmentPhase::Ready);
+        let inventory = call(&mut app, Method::AttachmentInventory(target.clone()));
+        assert_eq!(
+            inventory["result"]["inventory"]["runtime"]["incarnation"],
+            "owner"
+        );
+        assert!(call(&mut app, Method::AttachmentRefresh(target.clone()))
+            .get("result")
+            .is_some());
+        let response = call(
+            &mut app,
+            Method::AttachmentFocus(AttachmentFocusParams {
+                target: target.clone(),
+                expected_incarnation: "owner".into(),
+                workspace_id: "w1".into(),
+            }),
+        );
+        let operation: AttachmentOperationRef =
+            serde_json::from_value(response["result"]["operation"].clone()).unwrap();
+        assert!(
+            call(&mut app, Method::AttachmentFocusStatus(operation.clone()))
+                .get("result")
+                .is_some()
+        );
+        until(&mut app.attachments, |_| {
+            fixture.root.join("focus-running").exists()
+        });
+        assert_eq!(
+            call(
+                &mut app,
+                Method::AttachmentPaste(AttachmentPasteParams {
+                    target: target.clone(),
+                    text: "not accepted during focus".into(),
+                })
+            )["error"]["code"],
+            "attachment_input_fenced"
+        );
+        std::fs::write(fixture.root.join("focus-release"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.attachments.poll();
+            let status = call(&mut app, Method::AttachmentFocusStatus(operation.clone()));
+            let state = &status["result"]["status"]["state"];
+            assert_ne!(state, "failed", "{status}");
+            if state == "succeeded" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{status}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            call(
+                &mut app,
+                Method::AttachmentPaste(AttachmentPasteParams {
+                    target: target.clone(),
+                    text: "ctrl+/".into(),
+                })
+            )["result"]["accepted_bytes"],
+            6
+        );
+        assert_eq!(
+            call(&mut app, Method::AttachmentReleaseInput(target.clone()))["result"]
+                ["accepted_bytes"],
+            0
+        );
+        let mut stale = target.clone();
+        stale.generation += 1;
+        for method in [
+            Method::AttachmentInventory(stale.clone()),
+            Method::AttachmentRefresh(stale.clone()),
+            Method::AttachmentFocus(AttachmentFocusParams {
+                target: stale.clone(),
+                expected_incarnation: "owner".into(),
+                workspace_id: "w1".into(),
+            }),
+            Method::AttachmentFocusStatus(AttachmentOperationRef {
+                target: stale.clone(),
+                operation_id: operation.operation_id,
+            }),
+            Method::AttachmentPaste(AttachmentPasteParams {
+                target: stale.clone(),
+                text: "x".into(),
+            }),
+            Method::AttachmentReleaseInput(stale),
+        ] {
+            assert_eq!(
+                call(&mut app, method)["error"]["code"],
+                "attachment_not_found"
+            );
+        }
+        assert!(app.state.workspaces.is_empty());
+    }
+
+    #[test]
     fn checked_discovery_rejection_and_malformed_stream_fail_closed() {
         let fixture = Fixture::new();
         for mode in [
@@ -768,6 +997,14 @@ mod processes {
                 "attachment_already_open"
             );
         }
+        assert_eq!(
+            manager
+                .entries
+                .iter()
+                .filter(|entry| entry.control.is_some())
+                .count(),
+            MAX_ACTIVE
+        );
         assert_eq!(
             manager.open(params("fifth")).unwrap_err().code,
             "attachment_limit"
@@ -1008,12 +1245,611 @@ mod processes {
         }
     }
 
+    fn until(manager: &mut Manager, mut done: impl FnMut(&Manager) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            manager.poll();
+            if done(manager) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "attachment condition timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn connect_params(host: &str) -> AttachmentConnectParams {
+        AttachmentConnectParams {
+            target: host.into(),
+            session: "remote".into(),
+            binary: "kitsune".into(),
+            cols: 80,
+            rows: 24,
+        }
+    }
+
+    #[test]
+    fn concurrent_connect_aliases_claim_one_owner_and_retain_endpoint_override() {
+        let fixture = Fixture::new();
+        let mut manager = manager();
+        fixture.install(&mut manager);
+        let a = manager.connect(connect_params("alias-a")).unwrap();
+        let b = manager.connect(connect_params("alias-b")).unwrap();
+        assert_eq!(a.expected_incarnation, "");
+        assert_eq!(a.binary, "kitsune");
+        until(&mut manager, |manager| {
+            let all = manager.list();
+            all.iter().any(|i| i.phase == AttachmentPhase::Ready)
+                && all.iter().any(|i| i.phase == AttachmentPhase::Failed)
+        });
+        let all = manager.list();
+        let winner = all
+            .iter()
+            .find(|i| i.phase == AttachmentPhase::Ready)
+            .unwrap();
+        assert_eq!(winner.expected_incarnation, "owner");
+        let loser = all
+            .iter()
+            .find(|i| i.phase == AttachmentPhase::Failed)
+            .unwrap();
+        assert_eq!(
+            loser.error.as_ref().unwrap().code,
+            "attachment_already_open"
+        );
+        let calls = std::fs::read_to_string(fixture.root.join("calls")).unwrap();
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| line.starts_with("bridge "))
+                .count(),
+            1
+        );
+        assert_eq!(
+            manager.open(params("owner")).unwrap_err().code,
+            "attachment_already_open"
+        );
+        manager.close(&target(winner)).unwrap();
+        wait(&mut manager, &target(winner), AttachmentPhase::Closed);
+        assert!(manager.claims.lock().unwrap().is_empty());
+        assert_ne!(a.attachment_id, b.attachment_id);
+    }
+
+    #[test]
+    fn open_and_connect_share_claims_and_connect_checks_immutable_parent() {
+        let fixture = Fixture::new();
+        let mut manager = manager();
+        fixture.install(&mut manager);
+        let mut request = params("owner");
+        request.target = "blocked".into();
+        let reserved = manager.open(request).unwrap();
+        let connect = manager.connect(connect_params("fixture")).unwrap();
+        assert_eq!(
+            wait(&mut manager, &target(&connect), AttachmentPhase::Failed)
+                .error
+                .unwrap()
+                .code,
+            "attachment_already_open"
+        );
+        let own = manager.connect(connect_params("self")).unwrap();
+        assert_eq!(
+            wait(&mut manager, &target(&own), AttachmentPhase::Failed)
+                .error
+                .unwrap()
+                .code,
+            "attachment_self_owner"
+        );
+        assert!(!fixture.root.join("relay-self").exists());
+        manager.close(&target(&reserved)).unwrap();
+        wait(&mut manager, &target(&reserved), AttachmentPhase::Closed);
+    }
+
+    #[test]
+    fn inventory_revision_errors_staleness_and_owner_replacement_do_not_change_generation() {
+        let fixture = Fixture::new();
+        let mut manager = manager();
+        fixture.install(&mut manager);
+        let opened = manager.connect(connect_params("fixture")).unwrap();
+        let target = target(&opened);
+        wait(&mut manager, &target, AttachmentPhase::Ready);
+        let first = manager.inventory(&target).unwrap();
+        assert_eq!(first.runtime.as_ref().unwrap().incarnation, "owner");
+        manager.refresh(&target).unwrap();
+        until(&mut manager, |manager| {
+            manager.inventory(&target).unwrap().revision > first.revision
+        });
+        std::fs::write(fixture.root.join("describe-error"), "").unwrap();
+        manager.refresh(&target).unwrap();
+        until(&mut manager, |manager| {
+            manager.inventory(&target).unwrap().error.is_some()
+        });
+        assert_eq!(
+            manager.inspect(&target).unwrap().generation,
+            opened.generation
+        );
+        assert!(manager.inventory(&target).unwrap().runtime.is_some());
+        lock(&manager.entries[0].shared).inventory_at = Some(Instant::now() - STALE_AFTER);
+        assert!(manager.inventory(&target).unwrap().stale);
+        std::fs::remove_file(fixture.root.join("describe-error")).unwrap();
+        std::fs::write(fixture.root.join("replacement"), "").unwrap();
+        manager.refresh(&target).unwrap();
+        wait(&mut manager, &target, AttachmentPhase::Failed);
+        assert_eq!(
+            manager.inspect(&target).unwrap().error.unwrap().code,
+            "runtime_incarnation_mismatch"
+        );
+        assert_eq!(
+            manager
+                .inventory(&target)
+                .unwrap()
+                .runtime
+                .unwrap()
+                .incarnation,
+            "owner"
+        );
+        fixture.assert_reaped();
+    }
+
+    #[test]
+    fn periodic_inventory_is_completion_based_and_refresh_requests_coalesce() {
+        let fixture = Fixture::new();
+        let mut manager = manager();
+        fixture.install(&mut manager);
+        let opened = manager.connect(connect_params("fixture")).unwrap();
+        let target = target(&opened);
+        wait(&mut manager, &target, AttachmentPhase::Ready);
+        let first = manager.inventory(&target).unwrap().revision;
+        std::fs::write(fixture.root.join("block-describe"), "").unwrap();
+        lock(&manager.entries[0].shared).control_completed =
+            Some(Instant::now() - REFRESH_INTERVAL);
+        until(&mut manager, |_| {
+            fixture.root.join("describe-running").exists()
+        });
+        for _ in 0..20 {
+            assert!(manager.refresh(&target).unwrap().refreshing);
+        }
+        assert!(!lock(&manager.entries[0].shared).refresh_requested);
+        let released = Instant::now();
+        std::fs::write(fixture.root.join("describe-release"), "").unwrap();
+        until(&mut manager, |manager| {
+            let inventory = manager.inventory(&target).unwrap();
+            inventory.revision > first && !inventory.refreshing
+        });
+        let state = lock(&manager.entries[0].shared);
+        assert!(state.control_completed.unwrap() >= released);
+        assert_eq!(state.info.generation, opened.generation);
+        drop(state);
+        let calls = std::fs::read_to_string(fixture.root.join("calls")).unwrap();
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| line.starts_with("describe "))
+                .count(),
+            2
+        );
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| line.starts_with("bridge "))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn focus_has_one_running_latest_pending_superseded_history_and_actual_focus_refresh() {
+        let fixture = Fixture::new();
+        let mut manager = manager();
+        fixture.install(&mut manager);
+        let opened = manager.connect(connect_params("focus-block")).unwrap();
+        let target = target(&opened);
+        wait(&mut manager, &target, AttachmentPhase::Ready);
+        let focus = |id: &str| AttachmentFocusParams {
+            target: target.clone(),
+            expected_incarnation: "owner".into(),
+            workspace_id: id.into(),
+        };
+        assert!(manager.focus(focus("missing")).is_err());
+        let first = manager.focus(focus("w1")).unwrap();
+        until(&mut manager, |_| {
+            fixture.root.join("focus-running").exists()
+        });
+        assert_eq!(
+            manager
+                .paste(&target, "blocked while running")
+                .unwrap_err()
+                .code,
+            "attachment_input_fenced"
+        );
+        let replaced = manager.focus(focus("w1")).unwrap();
+        let latest = manager.focus(focus("w2")).unwrap();
+        assert_eq!(
+            manager
+                .paste(&target, "blocked across pending")
+                .unwrap_err()
+                .code,
+            "attachment_input_fenced"
+        );
+        assert_eq!(
+            manager.focus_status(&replaced).unwrap().state,
+            AttachmentFocusState::Superseded
+        );
+        std::fs::write(fixture.root.join("focus-release"), "").unwrap();
+        until(&mut manager, |manager| {
+            manager.focus_status(&latest).unwrap().state == AttachmentFocusState::Succeeded
+                && manager
+                    .inventory(&target)
+                    .unwrap()
+                    .runtime
+                    .unwrap()
+                    .focused_workspace_id
+                    .as_deref()
+                    == Some("w2")
+        });
+        assert_eq!(
+            manager.focus_status(&first).unwrap().state,
+            AttachmentFocusState::Succeeded
+        );
+        let calls = std::fs::read_to_string(fixture.root.join("calls")).unwrap();
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| line.starts_with("focus "))
+                .count(),
+            2
+        );
+        assert_eq!(
+            manager.inspect(&target).unwrap().generation,
+            opened.generation
+        );
+    }
+
+    #[test]
+    fn focus_unknown_is_not_retried_and_ack_survives_describe_error_and_close() {
+        for mode in ["focus-unknown", "ack-error"] {
+            let fixture = Fixture::new();
+            let mut manager = manager();
+            fixture.install(&mut manager);
+            let opened = manager.connect(connect_params(mode)).unwrap();
+            let target = target(&opened);
+            wait(&mut manager, &target, AttachmentPhase::Ready);
+            let operation = manager
+                .focus(AttachmentFocusParams {
+                    target: target.clone(),
+                    expected_incarnation: "owner".into(),
+                    workspace_id: "w1".into(),
+                })
+                .unwrap();
+            until(&mut manager, |manager| {
+                matches!(
+                    manager.focus_status(&operation).unwrap().state,
+                    AttachmentFocusState::Succeeded | AttachmentFocusState::Failed
+                )
+            });
+            if mode == "ack-error" {
+                until(&mut manager, |manager| {
+                    manager.inventory(&target).unwrap().error.is_some()
+                });
+                assert_eq!(
+                    manager.focus_status(&operation).unwrap().state,
+                    AttachmentFocusState::Succeeded
+                );
+            } else {
+                assert_eq!(
+                    manager
+                        .focus_status(&operation)
+                        .unwrap()
+                        .error
+                        .unwrap()
+                        .code,
+                    "remote_outcome_unknown"
+                );
+            }
+            manager.close(&target).unwrap();
+            wait(
+                &mut manager,
+                &target,
+                if mode == "focus-unknown" {
+                    AttachmentPhase::Failed
+                } else {
+                    AttachmentPhase::Closed
+                },
+            );
+            let calls = std::fs::read_to_string(fixture.root.join("calls")).unwrap();
+            assert_eq!(
+                calls
+                    .lines()
+                    .filter(|line| line.starts_with("focus "))
+                    .count(),
+                1
+            );
+            if mode == "ack-error" {
+                assert_eq!(
+                    manager.focus_status(&operation).unwrap().state,
+                    AttachmentFocusState::Succeeded
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paste_is_atomic_and_release_barrier_survives_full_queue_and_partial_record() {
+        let fixture = Fixture::new();
+        let mut manager = manager();
+        fixture.install(&mut manager);
+        let opened = manager.connect(connect_params("release-partial")).unwrap();
+        let target = target(&opened);
+        wait(&mut manager, &target, AttachmentPhase::Ready);
+        let text = "x".repeat(65536);
+        assert!(manager.paste(&target, &(text.clone() + "x")).is_err());
+        for _ in 0..4 {
+            manager.paste(&target, &text).unwrap();
+        }
+        until(&mut manager, |_| {
+            fixture.root.join("partial-input").exists()
+        });
+        assert_eq!(
+            lock(&manager.entries[0].shared).pending_bytes,
+            MAX_PENDING_BYTES
+        );
+        assert!(manager.paste(&target, "not accepted").is_err());
+        manager.release_input(&target).unwrap();
+        manager.release_input(&target).unwrap();
+        assert!(lock(&manager.entries[0].shared).input.is_empty());
+        manager
+            .paste(&target, "\u{00e9}\u{001f}\u{001b}[200~ctrl+/")
+            .unwrap();
+        std::fs::write(fixture.root.join("read-input"), "").unwrap();
+        until(&mut manager, |manager| {
+            lock(&manager.entries[0].shared).pending_messages == 0
+        });
+        until(&mut manager, |_| {
+            std::fs::read_to_string(fixture.root.join("input-records")).is_ok_and(|s| {
+                s.lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .filter(|record| record["type"] != "ping")
+                    .count()
+                    >= 3
+            })
+        });
+        let records: Vec<serde_json::Value> =
+            std::fs::read_to_string(fixture.root.join("input-records"))
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .filter(|r: &serde_json::Value| r["type"] != "ping")
+                .collect();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0]["type"], "paste");
+        assert_eq!(records[1]["type"], "release_input");
+        assert_eq!(records[2]["type"], "paste");
+        assert_eq!(
+            STANDARD
+                .decode(records[0]["data_base64"].as_str().unwrap())
+                .unwrap(),
+            text.as_bytes()
+        );
+        assert_eq!(
+            STANDARD
+                .decode(records[2]["data_base64"].as_str().unwrap())
+                .unwrap(),
+            "\u{00e9}\u{001f}\u{001b}[200~ctrl+/".as_bytes()
+        );
+    }
+
+    #[test]
+    fn old_peer_rejects_paste_and_release_without_queuing_new_records() {
+        let fixture = Fixture::new();
+        let mut manager = manager();
+        fixture.install(&mut manager);
+        let opened = manager.connect(connect_params("legacy")).unwrap();
+        let target = target(&opened);
+        wait(&mut manager, &target, AttachmentPhase::Ready);
+        assert_eq!(
+            manager.paste(&target, "text").unwrap_err().code,
+            "attachment_unsupported"
+        );
+        assert_eq!(
+            manager.release_input(&target).unwrap_err().code,
+            "attachment_unsupported"
+        );
+        let state = lock(&manager.entries[0].shared);
+        assert!(state.input.is_empty());
+        assert!(!state.release);
+    }
+
+    #[test]
+    fn partial_paste_is_consumed_and_release_acknowledged_before_auxiliary_focus() {
+        let fixture = Fixture::new();
+        let mut manager = manager();
+        fixture.install(&mut manager);
+        let opened = manager.connect(connect_params("focus-partial")).unwrap();
+        let target = target(&opened);
+        wait(&mut manager, &target, AttachmentPhase::Ready);
+        let text = "x".repeat(65536);
+        for _ in 0..4 {
+            manager.paste(&target, &text).unwrap();
+        }
+        until(&mut manager, |_| {
+            fixture.root.join("partial-input").exists()
+        });
+        let focus = |workspace: &str| AttachmentFocusParams {
+            target: target.clone(),
+            expected_incarnation: "owner".into(),
+            workspace_id: workspace.into(),
+        };
+        let first = manager.focus(focus("w1")).unwrap();
+        let latest = manager.focus(focus("w2")).unwrap();
+        assert_eq!(
+            manager.focus_status(&first).unwrap().state,
+            AttachmentFocusState::Superseded
+        );
+        {
+            let mut state = lock(&manager.entries[0].shared);
+            assert!(state.input.is_empty());
+            assert!(state.input_gate_closed);
+            // A fresh baseline is presentation readiness, not input permission.
+            state.phase(AttachmentPhase::Ready);
+        }
+        assert_eq!(
+            manager.paste(&target, "new").unwrap_err().code,
+            "attachment_input_fenced"
+        );
+        assert_eq!(
+            manager
+                .write(AttachmentWriteParams {
+                    attachment_id: target.attachment_id.clone(),
+                    generation: target.generation,
+                    data_base64: STANDARD.encode(b"new"),
+                })
+                .unwrap_err()
+                .code,
+            "attachment_input_fenced"
+        );
+        std::fs::write(fixture.root.join("read-input"), "").unwrap();
+        until(&mut manager, |_| {
+            fixture.root.join("fence-received").exists()
+        });
+        assert!(!fixture.root.join("actual-focus").exists());
+        assert_eq!(
+            manager.focus_status(&latest).unwrap().state,
+            AttachmentFocusState::Queued
+        );
+        assert!(manager.paste(&target, "still blocked").is_err());
+        let records: Vec<serde_json::Value> =
+            std::fs::read_to_string(fixture.root.join("input-records"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .filter(|record: &serde_json::Value| record["type"] != "ping")
+                .collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["type"], "paste");
+        assert_eq!(
+            STANDARD
+                .decode(records[0]["data_base64"].as_str().unwrap())
+                .unwrap(),
+            text.as_bytes()
+        );
+        assert_eq!(records[1]["type"], "input_fence");
+        std::fs::write(fixture.root.join("fence-release"), "").unwrap();
+        until(&mut manager, |manager| {
+            manager.focus_status(&latest).unwrap().state == AttachmentFocusState::Succeeded
+        });
+        manager.paste(&target, "after ack and focus").unwrap();
+        assert_eq!(
+            manager
+                .entries
+                .iter()
+                .filter(|entry| entry.worker.is_some())
+                .count(),
+            1
+        );
+        assert_eq!(
+            manager
+                .entries
+                .iter()
+                .filter(|entry| entry.control.is_some())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn wrong_fence_ack_closes_without_focus_or_reopening_input() {
+        let fixture = Fixture::new();
+        let mut manager = manager();
+        fixture.install(&mut manager);
+        let opened = manager.connect(connect_params("wrong-fence")).unwrap();
+        let target = target(&opened);
+        wait(&mut manager, &target, AttachmentPhase::Ready);
+        manager
+            .focus(AttachmentFocusParams {
+                target: target.clone(),
+                expected_incarnation: "owner".into(),
+                workspace_id: "w1".into(),
+            })
+            .unwrap();
+        wait(&mut manager, &target, AttachmentPhase::Failed);
+        assert!(!fixture.root.join("actual-focus").exists());
+        assert!(manager.paste(&target, "never").is_err());
+        assert_eq!(
+            manager.inspect(&target).unwrap().error.unwrap().code,
+            "attachment_fence_ack"
+        );
+    }
+
+    #[test]
+    fn peer_without_fence_allows_focus_only_before_any_accepted_input() {
+        let fixture = Fixture::new();
+        let mut manager = manager();
+        fixture.install(&mut manager);
+        let opened = manager.connect(connect_params("no-fence")).unwrap();
+        let target = target(&opened);
+        wait(&mut manager, &target, AttachmentPhase::Ready);
+        let focus = || AttachmentFocusParams {
+            target: target.clone(),
+            expected_incarnation: "owner".into(),
+            workspace_id: "w1".into(),
+        };
+        let operation = manager.focus(focus()).unwrap();
+        until(&mut manager, |manager| {
+            manager.focus_status(&operation).unwrap().state == AttachmentFocusState::Succeeded
+        });
+        manager.paste(&target, "accepted").unwrap();
+        assert_eq!(
+            manager.focus(focus()).unwrap_err().code,
+            "attachment_unsupported"
+        );
+        assert!(lock(&manager.entries[0].shared).fence.is_none());
+        assert!(!lock(&manager.entries[0].shared).input_gate_closed);
+    }
+
+    #[test]
+    fn missing_fence_ack_expires_without_auxiliary_mutation_or_gate_reopen() {
+        let fixture = Fixture::new();
+        let mut manager = manager();
+        fixture.install(&mut manager);
+        let opened = manager.connect(connect_params("focus-partial")).unwrap();
+        let target = target(&opened);
+        wait(&mut manager, &target, AttachmentPhase::Ready);
+        // This bridge pauses after the first input byte and again before ACK.
+        manager.paste(&target, "old").unwrap();
+        until(&mut manager, |_| {
+            fixture.root.join("partial-input").exists()
+        });
+        manager
+            .focus(AttachmentFocusParams {
+                target: target.clone(),
+                expected_incarnation: "owner".into(),
+                workspace_id: "w1".into(),
+            })
+            .unwrap();
+        std::fs::write(fixture.root.join("read-input"), "").unwrap();
+        until(&mut manager, |_| {
+            fixture.root.join("fence-received").exists()
+        });
+        lock(&manager.entries[0].shared)
+            .fence
+            .as_mut()
+            .unwrap()
+            .deadline = Instant::now();
+        wait(&mut manager, &target, AttachmentPhase::Failed);
+        assert!(!fixture.root.join("actual-focus").exists());
+        assert_eq!(
+            manager.inspect(&target).unwrap().error.unwrap().code,
+            "attachment_fence_deadline"
+        );
+        assert!(lock(&manager.entries[0].shared).input_gate_closed);
+    }
+
     const FAKE_SSH: &str = r#"#!/usr/bin/env python3
 import base64, json, os, shlex, sys, time
 root = os.path.dirname(__file__)
 open(os.path.join(root, 'pid-' + str(os.getpid())), 'w').close()
 args = shlex.split(sys.argv[-1])
 mode = sys.argv[-2]
+kind = 'bridge' if 'client-bridge' in args else ('focus' if 'focus-workspace' in args else 'describe')
+with open(os.path.join(root, 'calls'), 'a') as calls:
+    calls.write(kind + ' ' + mode + '\n')
 if any(k.startswith('KITSUNE_') for k in os.environ):
     raise SystemExit('unsanitized local environment')
 def emit(kind, **fields):
@@ -1021,7 +1857,36 @@ def emit(kind, **fields):
 if 'client-bridge' not in args:
     if mode == 'blocked':
         time.sleep(60)
-    runtime = dict(runtime_control=dict(version=1), embedded_attachment=dict(version=1), attachment_stream=dict(version=1), incarnation='replacement' if mode == 'stale' else 'owner', session='remote', version='different-build', protocol=9999, focused_workspace_id=None, workspaces=[])
+    if kind == 'describe' and os.path.exists(os.path.join(root, 'block-describe')):
+        open(os.path.join(root, 'describe-running'), 'w').close()
+        while not os.path.exists(os.path.join(root, 'describe-release')):
+            time.sleep(0.005)
+    if kind == 'focus':
+        workspace = args[-1]
+        if mode == 'focus-block':
+            open(os.path.join(root, 'focus-running'), 'w').close()
+            while not os.path.exists(os.path.join(root, 'focus-release')):
+                time.sleep(0.005)
+        if mode == 'focus-unknown':
+            print('not an acknowledgement', flush=True)
+            raise SystemExit(0)
+        with open(os.path.join(root, 'actual-focus'), 'w') as out:
+            out.write(workspace)
+        if mode == 'ack-error':
+            open(os.path.join(root, 'describe-error'), 'w').close()
+        print(json.dumps(dict(id='cli:api:focus-workspace', result=dict(type='runtime_workspace_focused', incarnation='owner', workspace_id=workspace))), flush=True)
+        raise SystemExit(0)
+    if os.path.exists(os.path.join(root, 'describe-error')):
+        print(json.dumps(dict(id='cli:api:describe', error=dict(code='fixture_error', message='describe unavailable'))), file=sys.stderr, flush=True)
+        raise SystemExit(1)
+    focus_path = os.path.join(root, 'actual-focus')
+    focused = open(focus_path).read() if os.path.exists(focus_path) else None
+    owner = 'parent' if mode == 'self' else ('replacement' if mode == 'stale' or os.path.exists(os.path.join(root, 'replacement')) else 'owner')
+    runtime = dict(runtime_control=dict(version=1), embedded_attachment=dict(version=1), attachment_stream=dict(version=1), attachment_control=dict(version=1), incarnation=owner, session='remote', version='different-build', protocol=9999, focused_workspace_id=focused, workspaces=[dict(workspace_id=w, label=w) for w in ['w1', 'w2']])
+    if mode not in ('legacy', 'no-fence'):
+        runtime['attachment_input_fence'] = dict(version=1)
+    if mode == 'legacy':
+        del runtime['attachment_control']
     if mode == 'badcap':
         runtime['attachment_stream']['version'] = 99
     print(json.dumps(dict(id='cli:api:describe', result=dict(type='runtime_description', runtime=runtime))), flush=True)
@@ -1049,6 +1914,13 @@ def frame(full):
     seq += 1
 frame(True)
 resize_race_initial = None
+if mode in ('release-partial', 'focus-partial'):
+    first = sys.stdin.read(1)
+    open(os.path.join(root, 'partial-input'), 'w').close()
+    while not os.path.exists(os.path.join(root, 'read-input')):
+        time.sleep(0.005)
+else:
+    first = ''
 if mode == 'blackhole':
     time.sleep(60)
 if mode == 'flood':
@@ -1068,9 +1940,18 @@ if mode in ('resync', 'resync-loop'):
     for _ in range(260):
         frame(False)
 for line in sys.stdin:
-    message = json.loads(line)
+    message = json.loads(first + line)
+    first = ''
+    with open(os.path.join(root, 'input-records'), 'a') as records:
+        records.write(json.dumps(message) + '\n')
     if message['type'] == 'ping':
         emit('pong')
+    elif message['type'] == 'input_fence':
+        open(os.path.join(root, 'fence-received'), 'w').close()
+        if mode == 'focus-partial':
+            while not os.path.exists(os.path.join(root, 'fence-release')):
+                time.sleep(0.005)
+        emit('input_fence_ack', id=('wrong' if mode == 'wrong-fence' else message['id']))
     elif message['type'] == 'input':
         frame(False)
     elif message['type'] == 'resize':
