@@ -1,6 +1,6 @@
 const API_SCHEMA_JSON: &str = include_str!("../../docs/next/api/kitsune-api.schema.json");
 
-use crate::api::schema::{EmptyParams, Method, Request};
+use crate::api::schema::{EmptyParams, Method, Request, RuntimeFocusWorkspaceParams};
 
 pub(super) fn run_api_command(args: &[String]) -> std::io::Result<i32> {
     let Some(subcommand) = args.first().map(String::as_str) else {
@@ -11,6 +11,7 @@ pub(super) fn run_api_command(args: &[String]) -> std::io::Result<i32> {
     match subcommand {
         "schema" => api_schema(&args[1..]),
         "snapshot" => api_snapshot(&args[1..]),
+        "describe" | "focus-workspace" => api_runtime(args),
         "help" | "--help" | "-h" => {
             print_api_help();
             Ok(0)
@@ -65,6 +66,48 @@ fn api_snapshot(args: &[String]) -> std::io::Result<i32> {
     })?)
 }
 
+fn api_runtime(args: &[String]) -> std::io::Result<i32> {
+    let request = match parse_runtime_request(args) {
+        Ok(request) => request,
+        Err(error) => {
+            error.print()?;
+            return Ok(error.exit_code());
+        }
+    };
+    super::print_response(&super::send_request(&request)?)
+}
+
+fn parse_runtime_request(args: &[String]) -> Result<Request, clap::Error> {
+    let matches = super::spec::api_command()
+        .bin_name(crate::product::command("api"))
+        .no_binary_name(true)
+        .try_get_matches_from(args)?;
+    let (id, method) = match matches.subcommand() {
+        Some(("describe", _)) => (
+            "cli:api:describe",
+            Method::RuntimeDescribe(EmptyParams::default()),
+        ),
+        Some(("focus-workspace", matches)) => (
+            "cli:api:focus-workspace",
+            Method::RuntimeFocusWorkspace(RuntimeFocusWorkspaceParams {
+                expected_incarnation: matches
+                    .get_one::<String>("expected-incarnation")
+                    .expect("required by command spec")
+                    .clone(),
+                workspace_id: matches
+                    .get_one::<String>("workspace_id")
+                    .expect("required by command spec")
+                    .clone(),
+            }),
+        ),
+        _ => unreachable!("only runtime API subcommands call this parser"),
+    };
+    Ok(Request {
+        id: id.into(),
+        method,
+    })
+}
+
 fn write_schema_file(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::write(path, API_SCHEMA_JSON)
 }
@@ -102,6 +145,11 @@ fn schema_summary_text() -> std::io::Result<String> {
 fn print_api_help() {
     eprintln!("{} api commands:", crate::product::cli_name());
     eprintln!("  {}", crate::product::command("api snapshot"));
+    eprintln!("  {}", crate::product::command("api describe"));
+    eprintln!(
+        "  {}",
+        crate::product::command("api focus-workspace WORKSPACE_ID --expected-incarnation TOKEN")
+    );
     eprintln!(
         "  {}",
         crate::product::command("api schema [--json | --output PATH]")
@@ -117,6 +165,89 @@ fn print_api_schema_help() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn runtime_control_arguments_preserve_exact_values() {
+        for workspace_id in ["w12", "001", "named workspace", "focused", " w1 "] {
+            for args in [
+                vec![
+                    "focus-workspace",
+                    workspace_id,
+                    "--expected-incarnation",
+                    "opaque",
+                ],
+                vec![
+                    "focus-workspace",
+                    "--expected-incarnation=opaque",
+                    workspace_id,
+                ],
+            ] {
+                let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+                let request = super::parse_runtime_request(&args).unwrap();
+                assert_eq!(
+                    serde_json::to_value(request).unwrap(),
+                    serde_json::json!({
+                        "id": "cli:api:focus-workspace", "method": "runtime.focus_workspace",
+                        "params": {"expected_incarnation": "opaque", "workspace_id": workspace_id}
+                    })
+                );
+            }
+        }
+        let request = super::parse_runtime_request(&["describe".into()]).unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::json!({"id": "cli:api:describe", "method": "runtime.describe", "params": {}})
+        );
+    }
+
+    #[test]
+    fn runtime_control_arguments_reject_missing_fence_and_malformed_combinations() {
+        for args in [
+            vec!["describe", "--json"],
+            vec!["describe", "extra"],
+            vec!["describe", "--expected-incarnation", "token"],
+            vec!["focus-workspace"],
+            vec!["focus-workspace", "w1"],
+            vec!["focus-workspace", "w1", "--expected-incarnation"],
+            vec!["focus-workspace", "w1", "--expected-incarnation", ""],
+            vec!["focus-workspace", "w1", "--expected-incarnation="],
+            vec!["focus-workspace", "", "--expected-incarnation", "token"],
+            vec!["focus-workspace", "--expected-incarnation", "token"],
+            vec![
+                "focus-workspace",
+                "w1",
+                "w2",
+                "--expected-incarnation",
+                "token",
+            ],
+            vec!["focus-workspace", "w1", "--unknown", "token"],
+            vec![
+                "focus-workspace",
+                "w1",
+                "--expected-incarnation",
+                "--unknown",
+            ],
+            vec![
+                "focus-workspace",
+                "w1",
+                "--expected-incarnation",
+                "a",
+                "--expected-incarnation",
+                "b",
+            ],
+            vec![
+                "focus-workspace",
+                "w1",
+                "--expected-incarnation",
+                "token",
+                "--json",
+            ],
+        ] {
+            let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            let error = super::parse_runtime_request(&args).unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{args:?}: {error}");
+        }
+    }
+
     #[test]
     fn schema_summary_text_stays_human_sized() {
         let text = super::schema_summary_text().unwrap();

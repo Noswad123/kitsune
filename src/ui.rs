@@ -17,7 +17,7 @@ mod panes;
 mod release_notes;
 mod scrollbar;
 mod settings;
-mod sidebar;
+pub(crate) mod sidebar;
 mod status;
 mod tab_surface;
 mod tabs;
@@ -84,9 +84,8 @@ pub(crate) use self::{
     },
     sidebar::{
         collapsed_sidebar_toggle_rect, compute_workspace_card_areas, expanded_sidebar_toggle_rect,
-        normalized_workspace_scroll, workspace_list_entries, workspace_list_entries_expanded,
-        workspace_list_scroll_metrics, workspace_list_scrollbar_rect, workspace_parent_group_state,
-        WorkspaceListEntry,
+        normalized_workspace_scroll, workspace_list_entries, workspace_list_scroll_metrics,
+        workspace_parent_group_state, WorkspaceListEntry,
     },
 };
 pub(crate) use self::{
@@ -235,7 +234,7 @@ fn compute_view_internal(
     resize_panes: bool,
     cell_size: crate::kitty_graphics::HostCellSize,
 ) {
-    if is_mobile_width(area, app.mobile_width_threshold) {
+    if !app.embedded_app && is_mobile_width(area, app.mobile_width_threshold) {
         app.sidebar_sections = Default::default();
         compute_mobile_view(app, terminal_runtimes, area, resize_panes, cell_size);
         app.compute_integration_views_snapshot(std::time::Instant::now());
@@ -243,7 +242,9 @@ fn compute_view_internal(
         return;
     }
 
-    let sidebar_w = if app.sidebar_collapsed {
+    let sidebar_w = if app.embedded_app {
+        0
+    } else if app.sidebar_collapsed {
         match app.sidebar_collapsed_mode {
             crate::config::SidebarCollapsedModeConfig::Compact => COLLAPSED_WIDTH,
             crate::config::SidebarCollapsedModeConfig::Hidden => 0,
@@ -262,10 +263,12 @@ fn compute_view_internal(
         .map(|ws| desktop_tab_bar_and_terminal_area(app, ws, main_area))
         .unwrap_or((Rect::default(), main_area));
 
-    app.compute_sidebar_sections(sidebar_area);
-    app.workspace_scroll = normalized_workspace_scroll(app, sidebar_area, app.workspace_scroll);
-
-    let workspace_card_areas = compute_workspace_card_areas(app, sidebar_area);
+    if app.embedded_app {
+        app.sidebar_sections = Default::default();
+    } else {
+        app.compute_sidebar_sections(sidebar_area);
+        app.workspace_scroll = normalized_workspace_scroll(app, sidebar_area, app.workspace_scroll);
+    }
 
     let tab_bar_view = app
         .active
@@ -315,10 +318,13 @@ fn compute_view_internal(
         })
         .unwrap_or_default();
 
+    let machine_geometry = sidebar::machines::geometry(app);
+    let workspace_card_areas = machine_geometry.local_cards(app);
     app.view = crate::app::ViewState {
         layout: ViewLayout::Desktop,
         sidebar_rect: sidebar_area,
         workspace_card_areas,
+        machine_geometry,
         tab_bar_rect,
         tab_hit_areas: tab_bar_view.tab_hit_areas,
         tab_scroll_left_hit_area: tab_bar_view.scroll_left_hit_area,
@@ -331,7 +337,10 @@ fn compute_view_internal(
         pane_infos,
         split_borders,
     };
-    app.sync_copy_mode_search_geometry();
+    // Background projections do not change the shared terminal/search geometry.
+    if resize_panes {
+        app.sync_copy_mode_search_geometry();
+    }
     app.compute_integration_views_snapshot(std::time::Instant::now());
     app.compute_integration_inspector(area, std::time::Instant::now());
 }
@@ -384,6 +393,7 @@ fn compute_mobile_view(
         layout: ViewLayout::Mobile,
         sidebar_rect: Rect::default(),
         workspace_card_areas: Vec::new(),
+        machine_geometry: Default::default(),
         tab_bar_rect: Rect::default(),
         tab_hit_areas: Vec::new(),
         tab_scroll_left_hit_area: Rect::default(),
@@ -396,7 +406,9 @@ fn compute_mobile_view(
         pane_infos,
         split_borders,
     };
-    app.sync_copy_mode_search_geometry();
+    if resize_panes {
+        app.sync_copy_mode_search_geometry();
+    }
 }
 
 /// Render the UI — reads AppState but does not mutate it.
@@ -642,6 +654,46 @@ mod tests {
             ),
             bottom_center_toast.height
         );
+    }
+
+    #[test]
+    fn embedded_desktop_geometry_has_no_sidebar_even_on_tiny_mobile_surfaces() {
+        let mut app = AppState::test_with_adversarial_identity_state();
+        app.mode = Mode::Terminal;
+        app.embedded_app = true;
+        let focus = app.workspaces[0].focused_pane_id();
+        let active_tab = app.workspaces[0].active_tab;
+        for collapsed in [false, true] {
+            app.sidebar_collapsed = collapsed;
+            for (width, height) in (0..=4)
+                .flat_map(|w| (0..=4).map(move |h| (w, h)))
+                .chain([(44, 20), (106, 30)])
+            {
+                let area = Rect::new(0, 0, width, height);
+                compute_view(&mut app, area);
+                assert_eq!(app.view.layout, ViewLayout::Desktop);
+                assert_eq!(app.view.sidebar_rect.width, 0);
+                assert_eq!(app.view.terminal_area.x, 0);
+                assert_eq!(app.view.terminal_area.width, width);
+                assert!(app.view.workspace_card_areas.is_empty());
+                assert!(app.sidebar_sections.sections.is_empty());
+                assert_eq!(app.sidebar_sections.menu, Rect::default());
+                assert_eq!(app.sidebar_sections.toggle, Rect::default());
+                assert_eq!(app.sidebar_new_button_rect(), Rect::default());
+                assert_eq!(app.view.mobile_header_rect, Rect::default());
+                assert_eq!(app.view.mobile_menu_hit_area, Rect::default());
+                assert_eq!(app.sidebar_collapsed, collapsed);
+                assert_eq!(app.workspaces[0].focused_pane_id(), focus);
+                assert_eq!(app.workspaces[0].active_tab, active_tab);
+                app.assert_invariants_for_test();
+                if width > 0 && height > 0 {
+                    let computed = app.integration_views_computed.clone();
+                    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                    terminal.draw(|frame| render(&app, frame)).unwrap();
+                    assert_eq!(app.integration_views_computed, computed);
+                }
+            }
+        }
     }
 
     #[test]

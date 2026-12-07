@@ -848,6 +848,7 @@ fn success_response_round_trips() {
             capabilities: Some(ServerCapabilities {
                 live_handoff: true,
                 detached_server_daemon: true,
+                embedded_app: true,
             }),
         },
     };
@@ -855,6 +856,62 @@ fn success_response_round_trips() {
     let json = serde_json::to_string(&response).unwrap();
     let restored: SuccessResponse = serde_json::from_str(&json).unwrap();
     assert_eq!(restored, response);
+}
+
+#[test]
+fn server_capabilities_embedded_app_round_trips() {
+    for embedded_app in [false, true] {
+        let capabilities = ServerCapabilities {
+            live_handoff: true,
+            detached_server_daemon: true,
+            embedded_app,
+        };
+        let json = serde_json::to_value(&capabilities).unwrap();
+        assert_eq!(json["embedded_app"], embedded_app);
+        assert_eq!(
+            serde_json::from_value::<ServerCapabilities>(json).unwrap(),
+            capabilities
+        );
+    }
+}
+
+#[test]
+fn server_capabilities_missing_optional_fields_default_false() {
+    for json in [
+        serde_json::json!({"live_handoff": true}),
+        serde_json::json!({"live_handoff": true, "detached_server_daemon": true}),
+    ] {
+        let capabilities: ServerCapabilities = serde_json::from_value(json.clone()).unwrap();
+        assert!(!capabilities.embedded_app);
+        assert_eq!(
+            capabilities.detached_server_daemon,
+            json["detached_server_daemon"].as_bool().unwrap_or(false)
+        );
+    }
+
+    let response: SuccessResponse = serde_json::from_value(serde_json::json!({
+        "id": "req_1",
+        "result": {"type": "pong", "version": "0.1.2", "protocol": 6}
+    }))
+    .unwrap();
+    assert!(matches!(
+        response.result,
+        ResponseResult::Pong {
+            capabilities: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn server_capabilities_schema_advertises_optional_embedded_app() {
+    let schema = serde_json::to_value(schemars::schema_for!(ServerCapabilities)).unwrap();
+    assert_eq!(schema["properties"]["embedded_app"]["type"], "boolean");
+    assert_eq!(schema["properties"]["embedded_app"]["default"], false);
+    assert!(!schema["required"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("embedded_app")));
 }
 
 #[test]

@@ -68,6 +68,7 @@ pub mod integration_views;
 pub mod integrations;
 pub mod panes;
 pub mod response;
+pub mod runtime;
 pub mod server;
 pub mod session;
 pub mod tabs;
@@ -82,6 +83,7 @@ pub use integration_views::*;
 pub use integrations::*;
 pub use panes::*;
 pub use response::*;
+pub use runtime::*;
 pub use server::*;
 pub use session::{AnnotationInfo, CommandSubmissionInfo, ProcessObservationInfo, SessionSnapshot};
 pub use tabs::*;
@@ -127,6 +129,10 @@ pub enum Method {
     ClientWindowTitleClear(EmptyParams),
     #[serde(rename = "session.snapshot")]
     SessionSnapshot(EmptyParams),
+    #[serde(rename = "runtime.describe")]
+    RuntimeDescribe(EmptyParams),
+    #[serde(rename = "runtime.focus_workspace")]
+    RuntimeFocusWorkspace(RuntimeFocusWorkspaceParams),
     #[serde(rename = "terminal.inspect")]
     TerminalInspect(TerminalInspectParams),
     #[serde(rename = "terminal.focus")]

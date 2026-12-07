@@ -67,6 +67,7 @@ pub fn start_server(
         Some(ServerCapabilities {
             live_handoff: crate::platform::capabilities().live_handoff,
             detached_server_daemon: crate::platform::current_process_is_detached_server_daemon(),
+            embedded_app: true,
         }),
     )
 }
@@ -337,6 +338,8 @@ fn api_method_name(method: &Method) -> &'static str {
         Method::ClientWindowTitleSet(_) => "client.window_title.set",
         Method::ClientWindowTitleClear(_) => "client.window_title.clear",
         Method::SessionSnapshot(_) => "session.snapshot",
+        Method::RuntimeDescribe(_) => "runtime.describe",
+        Method::RuntimeFocusWorkspace(_) => "runtime.focus_workspace",
         Method::TerminalInspect(_) => "terminal.inspect",
         Method::TerminalFocus(_) => "terminal.focus",
         Method::ViewOpen(_) => "integration.view.open",
@@ -926,13 +929,23 @@ mod tests {
             Some(ServerCapabilities {
                 live_handoff: true,
                 detached_server_daemon: true,
+                embedded_app: true,
             }),
             None,
         );
 
         let parsed: SuccessResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(parsed.id, "req_1");
-        assert!(matches!(parsed.result, ResponseResult::Pong { .. }));
+        assert!(matches!(
+            parsed.result,
+            ResponseResult::Pong {
+                capabilities: Some(ServerCapabilities {
+                    embedded_app: true,
+                    ..
+                }),
+                ..
+            }
+        ));
     }
 
     #[test]

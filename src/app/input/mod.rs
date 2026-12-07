@@ -759,6 +759,20 @@ fn app_for_mouse_test() -> App {
 }
 
 #[cfg(test)]
+fn display_mouse_test_view(app: &mut App, area: ratatui::layout::Rect) {
+    crate::ui::compute_view(&mut app.state, area);
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+            .unwrap();
+    terminal
+        .draw(|frame| {
+            crate::ui::render_with_runtime_registry(&app.state, &app.terminal_runtimes, frame)
+        })
+        .unwrap();
+    app.state.commit_integration_views_render();
+}
+
+#[cfg(test)]
 fn mouse(
     kind: crossterm::event::MouseEventKind,
     col: u16,

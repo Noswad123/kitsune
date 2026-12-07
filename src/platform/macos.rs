@@ -15,6 +15,62 @@ use super::{
 const PROC_PGRP_ONLY: u32 = 2;
 const SERVER_NOFILE_LIMIT_TARGET: libc::rlim_t = 8192;
 
+pub(crate) fn configure_owned_process_group(command: &mut Command) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+    Ok(())
+}
+
+pub(crate) fn terminate_owned_process_group(group_id: u32) {
+    if let Ok(group_id) = i32::try_from(group_id) {
+        // SAFETY: The child was spawned in its own group; never signal our group.
+        if group_id > 0 && unsafe { libc::kill(-group_id, libc::SIGKILL) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                tracing::warn!(%error, group_id, "could not kill owned process group");
+            }
+        }
+    }
+}
+
+pub(crate) fn owned_child_has_exited(pid: u32) -> std::io::Result<bool> {
+    // SAFETY: waitid initializes a valid siginfo_t. WNOWAIT leaves the owned
+    // child unreaped, preventing PID/group-ID reuse until group cleanup.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result < 0 {
+        let error = std::io::Error::last_os_error();
+        return if error.kind() == std::io::ErrorKind::Interrupted {
+            Ok(false)
+        } else {
+            Err(error)
+        };
+    }
+    Ok(info.si_pid != 0)
+}
+
+pub(crate) fn nonblocking_child_pipes(
+    stdout: &std::process::ChildStdout,
+    stderr: &std::process::ChildStderr,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
+        // SAFETY: These descriptors are borrowed from live child pipes.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Returns the OS hostname, never an inherited environment override.
 pub(crate) fn hostname() -> Option<String> {
     let mut buffer = [0_u8; 256];

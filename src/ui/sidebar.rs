@@ -1,4 +1,5 @@
 pub(crate) mod integrations;
+pub(crate) mod machines;
 pub(crate) mod sections;
 mod tokens;
 
@@ -112,58 +113,6 @@ pub(super) fn agent_panel_status_key(state: AgentState, seen: bool) -> &'static 
     }
 }
 
-fn workspace_row_height(app: &AppState, ws: &crate::workspace::Workspace, indented: bool) -> u16 {
-    let (state, seen) = ws.aggregate_state(&app.terminals);
-    let label = if indented {
-        grouped_child_display_label(
-            &ws.display_name_from_terminals(&app.terminals),
-            ws.branch().as_deref(),
-            ws.custom_name.is_some(),
-        )
-    } else {
-        ws.display_name_from_terminals(&app.terminals)
-    };
-    let token_values = ws.metadata_tokens.values();
-    tokens::space_rows(
-        &app.sidebar_spaces,
-        SpaceTokenContext {
-            workspace: &label,
-            branch: ws.branch().as_deref(),
-            state_text: state_label(state, seen),
-            ahead_behind: ws.git_ahead_behind(),
-            tokens: &token_values,
-            suppress_git_details: indented,
-        },
-    )
-    .len()
-    .max(1)
-    .min(u16::MAX as usize) as u16
-}
-
-fn workspace_row_height_in_body(
-    app: &AppState,
-    workspace: &crate::workspace::Workspace,
-    indented: bool,
-    body_height: u16,
-) -> u16 {
-    workspace_row_height(app, workspace, indented).min(body_height)
-}
-
-fn workspace_entry_gap(
-    app: &AppState,
-    entries: &[WorkspaceListEntry],
-    entry_idx: usize,
-    indented: bool,
-) -> u16 {
-    if entry_idx + 1 < entries.len()
-        && !(indented && next_entry_is_indented_workspace(entries, entry_idx))
-    {
-        app.sidebar_spaces.row_gap
-    } else {
-        0
-    }
-}
-
 fn workspace_attention_priority(state: AgentState, seen: bool) -> u8 {
     match (state, seen) {
         (AgentState::Blocked, _) => 4,
@@ -229,13 +178,6 @@ pub(crate) enum WorkspaceListEntry {
     Workspace { ws_idx: usize, indented: bool },
 }
 
-pub(crate) fn next_entry_is_indented_workspace(entries: &[WorkspaceListEntry], idx: usize) -> bool {
-    matches!(
-        entries.get(idx.saturating_add(1)),
-        Some(WorkspaceListEntry::Workspace { indented: true, .. })
-    )
-}
-
 pub(crate) fn normalized_workspace_scroll(app: &AppState, _area: Rect, requested: usize) -> usize {
     let ws_area = app.spaces_body();
     let body = workspace_list_body_rect(ws_area, false);
@@ -243,7 +185,7 @@ pub(crate) fn normalized_workspace_scroll(app: &AppState, _area: Rect, requested
         return requested;
     }
 
-    if workspace_list_entries(app).is_empty() {
+    if machines::rows(app, false).is_empty() {
         0
     } else {
         requested.min(workspace_list_bottom_start(app, ws_area))
@@ -251,14 +193,13 @@ pub(crate) fn normalized_workspace_scroll(app: &AppState, _area: Rect, requested
 }
 
 pub(crate) fn workspace_list_entries(app: &AppState) -> Vec<WorkspaceListEntry> {
+    if app
+        .collapsed_sidebar_sections
+        .contains(&sections::SectionId::Spaces)
+    {
+        return Vec::new();
+    }
     workspace_list_entries_inner(app, false)
-}
-
-/// Like [`workspace_list_entries`] but always expands worktree groups, ignoring
-/// `collapsed_space_keys`. The mobile switcher has no collapse affordance and
-/// always shows the full worktree tree.
-pub(crate) fn workspace_list_entries_expanded(app: &AppState) -> Vec<WorkspaceListEntry> {
-    workspace_list_entries_inner(app, true)
 }
 
 fn workspace_list_entries_inner(app: &AppState, force_expanded: bool) -> Vec<WorkspaceListEntry> {
@@ -371,56 +312,13 @@ pub(crate) fn workspace_list_body_rect(area: Rect, has_scrollbar: bool) -> Rect 
 }
 
 fn workspace_list_visible_count(app: &AppState, area: Rect, scroll: usize) -> usize {
-    let body = workspace_list_body_rect(area, false);
-    if body.width == 0 || body.height == 0 {
-        return 0;
-    }
-
-    let mut used_rows = 0u16;
-    let mut visible = 0usize;
-    let entries = workspace_list_entries(app);
-    for (entry_idx, entry) in entries.iter().enumerate().skip(scroll) {
-        let (row_height, gap) = match entry {
-            WorkspaceListEntry::Workspace { ws_idx, indented } => {
-                let Some(ws) = app.workspaces.get(*ws_idx) else {
-                    continue;
-                };
-                (
-                    workspace_row_height_in_body(app, ws, *indented, body.height),
-                    workspace_entry_gap(app, &entries, entry_idx, *indented),
-                )
-            }
-        };
-        if used_rows.saturating_add(row_height) > body.height {
-            break;
-        }
-        used_rows = used_rows.saturating_add(row_height);
-        visible += 1;
-        used_rows = used_rows.saturating_add(gap).min(body.height);
-    }
-    visible
+    machines::layout(&machines::rows(app, false), area, scroll)
+        .rows
+        .len()
 }
 
 fn workspace_list_bottom_start(app: &AppState, area: Rect) -> usize {
-    let body = workspace_list_body_rect(area, false);
-    let entries = workspace_list_entries(app);
-    let mut used_rows = 0u16;
-    let mut start = entries.len();
-    for (entry_idx, entry) in entries.iter().enumerate().rev() {
-        let WorkspaceListEntry::Workspace { ws_idx, indented } = entry;
-        let Some(workspace) = app.workspaces.get(*ws_idx) else {
-            continue;
-        };
-        let gap = workspace_entry_gap(app, &entries, entry_idx, *indented);
-        let needed = workspace_row_height_in_body(app, workspace, *indented, body.height)
-            .saturating_add(gap);
-        if used_rows.saturating_add(needed) > body.height {
-            break;
-        }
-        used_rows = used_rows.saturating_add(needed);
-        start = entry_idx;
-    }
-    start.min(entries.len().saturating_sub(1))
+    machines::bottom_start(&machines::rows(app, false), area.height)
 }
 
 pub(crate) fn workspace_list_scroll_metrics(
@@ -441,12 +339,13 @@ pub(crate) fn workspace_list_scroll_metrics(
 pub(crate) fn workspace_list_scrollbar_rect(app: &AppState, area: Rect) -> Option<Rect> {
     let metrics = workspace_list_scroll_metrics(app, area);
     let body = workspace_list_body_rect(area, true);
-    (should_show_scrollbar(metrics) && body.width > 0 && body.height > 0).then_some(Rect::new(
-        area.x + area.width.saturating_sub(1),
-        body.y,
-        1,
-        body.height,
-    ))
+    (area.width > 1 && should_show_scrollbar(metrics) && body.width > 0 && body.height > 0)
+        .then_some(Rect::new(
+            area.x + area.width.saturating_sub(1),
+            body.y,
+            1,
+            body.height,
+        ))
 }
 
 #[cfg(test)]
@@ -552,49 +451,7 @@ pub(crate) fn compute_workspace_list_areas(
     app: &AppState,
     _area: Rect,
 ) -> (Vec<crate::app::state::WorkspaceCardArea>, Vec<()>) {
-    let ws_area = app.spaces_body();
-    if ws_area == Rect::default() {
-        return (Vec::new(), Vec::new());
-    }
-
-    let metrics = workspace_list_scroll_metrics(app, ws_area);
-    let body = workspace_list_body_rect(ws_area, should_show_scrollbar(metrics));
-    if body.width == 0 || body.height == 0 {
-        return (Vec::new(), Vec::new());
-    }
-
-    let scroll = app.workspace_scroll;
-    let mut row_y = body.y;
-    let body_bottom = body.y + body.height;
-    let mut cards = Vec::new();
-    let headers = Vec::new();
-
-    let entries = workspace_list_entries(app);
-    for (entry_idx, entry) in entries.iter().enumerate().skip(scroll) {
-        match entry {
-            WorkspaceListEntry::Workspace { ws_idx, indented } => {
-                let Some(ws) = app.workspaces.get(*ws_idx) else {
-                    continue;
-                };
-                let row_height = workspace_row_height_in_body(app, ws, *indented, body.height);
-                let gap = workspace_entry_gap(app, &entries, entry_idx, *indented);
-                if row_y.saturating_add(row_height) > body_bottom {
-                    break;
-                }
-                cards.push(crate::app::state::WorkspaceCardArea {
-                    ws_idx: *ws_idx,
-                    rect: Rect::new(body.x, row_y, body.width, row_height),
-                    indented: *indented,
-                });
-                row_y = row_y
-                    .saturating_add(row_height)
-                    .saturating_add(gap)
-                    .min(body_bottom);
-            }
-        }
-    }
-
-    (cards, headers)
+    (machines::geometry(app).local_cards(app), Vec::new())
 }
 
 pub(crate) fn compute_workspace_card_areas(
@@ -684,7 +541,7 @@ fn render_section_headers(app: &AppState, frame: &mut Frame) {
     let compact = (content_width <= 3).then(|| sections::compact_labels(sources, content_width));
     for section in &app.sidebar_sections.sections {
         let label = match &section.id {
-            SectionId::Spaces => "Spaces".to_owned(),
+            SectionId::Spaces => continue,
             SectionId::Integration(id) if id == "coven" => {
                 if app
                     .integration_views
@@ -707,12 +564,7 @@ fn render_section_headers(app: &AppState, frame: &mut Frame) {
         } else {
             "▾"
         };
-        let mut header = section.header;
-        if section.id == SectionId::Spaces {
-            header.width = header
-                .width
-                .saturating_sub(app.sidebar_new_button_rect().width);
-        }
+        let header = section.header;
         let text = if let Some(labels) = &compact {
             let index = match &section.id {
                 SectionId::Spaces => Some(0),
@@ -961,7 +813,7 @@ fn apply_token_style(mut style: Style, patch: crate::config::SidebarTokenStyle) 
 
 fn render_workspace_list(
     app: &AppState,
-    terminal_runtimes: &TerminalRuntimeRegistry,
+    _terminal_runtimes: &TerminalRuntimeRegistry,
     frame: &mut Frame,
     area: Rect,
     is_navigating: bool,
@@ -986,19 +838,83 @@ fn render_workspace_list(
 
     let metrics = workspace_list_scroll_metrics(app, area);
     let scrollbar_rect = workspace_list_scrollbar_rect(app, area);
-    let cards = &app.view.workspace_card_areas;
-    let visual_order = app.visible_workspace_order();
+    let geometry = &app.view.machine_geometry;
 
-    for card in cards {
-        let i = card.ws_idx;
-        let ws = &app.workspaces[i];
+    if let Some(track) = scrollbar_rect {
+        render_scrollbar(frame, metrics, track, p.surface_dim, p.overlay0, "▕");
+    }
+
+    for card in &geometry.rows {
+        let (intent, summary, number) = match &card.row.kind {
+            machines::RowKind::Header {
+                label,
+                folded,
+                active,
+                runtime,
+                ..
+            } => {
+                let mut rect = card.rect;
+                for x in rect.x..rect.right() {
+                    frame.buffer_mut()[(x, rect.y)]
+                        .set_symbol(" ")
+                        .set_style(Style::default());
+                }
+                if *runtime == machines::RuntimeId::Local {
+                    rect.width = rect
+                        .width
+                        .saturating_sub(app.sidebar_new_button_rect().width);
+                }
+                let marker = if *folded { "▸" } else { "▾" };
+                let label = if rect.width <= 3 {
+                    label
+                        .chars()
+                        .take(if rect.width == 1 {
+                            1
+                        } else {
+                            rect.width.saturating_sub(1)
+                        } as usize)
+                        .collect::<String>()
+                } else {
+                    label.clone()
+                };
+                let text = if rect.width == 1 {
+                    label
+                } else if rect.width <= 3 {
+                    format!("{marker}{label}")
+                } else {
+                    format!("{marker} {label}{}", if *active { " *" } else { "" })
+                };
+                frame.render_widget(
+                    Paragraph::new(crate::annotations::render_text(&text, rect.width as usize))
+                        .style(Style::default().fg(if *active { p.accent } else { p.overlay0 })),
+                    rect,
+                );
+                continue;
+            }
+            machines::RowKind::Status { message, .. } => {
+                frame.render_widget(
+                    Paragraph::new(crate::annotations::render_text(
+                        message,
+                        card.rect.width as usize,
+                    ))
+                    .style(Style::default().fg(p.overlay0)),
+                    card.rect,
+                );
+                continue;
+            }
+            machines::RowKind::Workspace {
+                intent,
+                summary,
+                number,
+            } => (intent, summary, number),
+        };
+        let local_index = machines::resolve_local(app, intent);
         let row_y = card.rect.y;
         let row_height = card.rect.height;
-        let selected = i == app.selected && is_navigating;
-        let is_active = Some(i) == app.active;
-        let is_dragged = dragged_ws_idx == Some(i);
+        let selected = summary.selected && is_navigating;
+        let is_active = summary.active;
+        let is_dragged = local_index.is_some() && dragged_ws_idx == local_index;
         let highlighted = selected || is_active || is_dragged;
-        let (agg_state, agg_seen) = ws.aggregate_state(&app.terminals);
 
         if highlighted {
             let bg = if selected {
@@ -1024,20 +940,15 @@ fn render_workspace_list(
         } else {
             Style::default().fg(p.subtext0)
         };
-        let parent_group = (!card.indented)
-            .then(|| workspace_parent_group_state(app, i))
-            .flatten();
+        let parent_group = &summary.parent_group;
 
         if card.rect.width <= 3 {
             // Compact rows must identify even indented/inactive children, never
             // spend the entire clickable width on indentation or status tokens.
             // Numbers match shortcuts in the full visual order, not this viewport.
-            let Some(position) = visual_order.iter().position(|ws_idx| *ws_idx == i) else {
-                continue;
-            };
             let prefix = if card.rect.width < 2 {
                 ""
-            } else if let Some((_, collapsed)) = &parent_group {
+            } else if let Some((_, collapsed)) = parent_group {
                 if *collapsed {
                     "▸"
                 } else {
@@ -1050,7 +961,12 @@ fn render_workspace_list(
             };
             frame.render_widget(
                 Paragraph::new(truncate_end(
-                    &format!("{prefix}{}", position + 1),
+                    &format!(
+                        "{prefix}{}",
+                        number
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| summary.label.clone())
+                    ),
                     card.rect.width as usize,
                 ))
                 .style(name_style),
@@ -1059,17 +975,8 @@ fn render_workspace_list(
             continue;
         }
 
-        let label = ws.display_name_from(&app.terminals, terminal_runtimes);
-        let display_label = if card.indented {
-            grouped_child_display_label(&label, ws.branch().as_deref(), ws.custom_name.is_some())
-        } else {
-            label
-        };
-        let (display_state, display_seen) = parent_group
-            .as_ref()
-            .filter(|(_, collapsed)| *collapsed)
-            .map(|(key, _)| space_aggregate_state(app, key))
-            .unwrap_or((agg_state, agg_seen));
+        let display_label = &summary.label;
+        let (display_state, display_seen) = (summary.state, summary.seen);
         let state_icon = state_dot(display_state, display_seen, p);
         let state_text_style = Style::default()
             .fg(state_label_color(display_state, display_seen, p))
@@ -1079,16 +986,15 @@ fn render_workspace_list(
         } else {
             p.overlay0
         });
-        let token_values = ws.metadata_tokens.values();
         let rows = tokens::space_rows(
             &app.sidebar_spaces,
             SpaceTokenContext {
-                workspace: &display_label,
-                branch: ws.branch().as_deref(),
+                workspace: display_label,
+                branch: summary.branch.as_deref(),
                 state_text: state_label(display_state, display_seen),
-                ahead_behind: ws.git_ahead_behind(),
-                tokens: &token_values,
-                suppress_git_details: card.indented,
+                ahead_behind: summary.ahead_behind,
+                tokens: &summary.tokens,
+                suppress_git_details: summary.indented,
             },
         );
 
@@ -1098,7 +1004,7 @@ fn render_workspace_list(
             }
             let mut spans = Vec::new();
             if row_index == 0 {
-                if card.indented {
+                if summary.indented {
                     spans.push(Span::raw("   "));
                 } else if let Some((_, collapsed)) = parent_group.as_ref() {
                     spans.push(Span::styled(
@@ -1110,17 +1016,17 @@ fn render_workspace_list(
                     spans.push(Span::raw(" "));
                 }
             } else {
-                spans.push(Span::raw(if card.indented { "     " } else { "   " }));
+                spans.push(Span::raw(if summary.indented { "     " } else { "   " }));
             }
             let prefix_width = if row_index == 0 {
-                if card.indented {
+                if summary.indented {
                     3
                 } else if parent_group.is_some() {
                     2
                 } else {
                     1
                 }
-            } else if card.indented {
+            } else if summary.indented {
                 5
             } else {
                 3
@@ -1151,10 +1057,6 @@ fn render_workspace_list(
             buf[(x, y)].set_symbol("─");
             buf[(x, y)].set_style(Style::default().fg(p.accent));
         }
-    }
-
-    if let Some(track) = scrollbar_rect {
-        render_scrollbar(frame, metrics, track, p.surface_dim, p.overlay0, "▕");
     }
 
     if app.mouse_capture {
@@ -1246,9 +1148,15 @@ mod tests {
     use crate::{detect::Agent, workspace::Workspace};
     use ratatui::{backend::TestBackend, Terminal};
 
-    fn assert_generic_empty_lower_panel(app: &mut AppState, area: Rect) {
+    fn project_sidebar(app: &mut AppState, area: Rect) {
         app.view.sidebar_rect = area;
         app.compute_sidebar_sections(area);
+        app.view.machine_geometry = machines::geometry(app);
+        app.view.workspace_card_areas = app.view.machine_geometry.local_cards(app);
+    }
+
+    fn assert_generic_empty_lower_panel(app: &mut AppState, area: Rect) {
+        project_sidebar(app, area);
         app.compute_integration_views_snapshot(std::time::Instant::now());
         let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
         terminal
@@ -1301,7 +1209,8 @@ mod tests {
         let mut app = crate::app::state::AppState::test_new();
         app.mouse_capture = true;
         app.view.sidebar_rect = Rect::new(0, 0, 16, 12);
-        app.compute_sidebar_sections(app.view.sidebar_rect);
+        let area = app.view.sidebar_rect;
+        project_sidebar(&mut app, area);
         let ws_area = app.spaces_body();
         let mut terminal = Terminal::new(TestBackend::new(16, 12)).unwrap();
 
@@ -1318,11 +1227,11 @@ mod tests {
 
         assert!(row_text(terminal.backend().buffer(), 0, ws_area.width).starts_with("menu"));
         let spaces_row = row_text(terminal.backend().buffer(), 1, ws_area.width);
-        assert!(spaces_row.starts_with("▾ Spaces"));
+        assert!(spaces_row.starts_with("▾ Local"));
         assert!(spaces_row.ends_with("new"));
         assert_eq!(app.global_launcher_rect().y, 0);
         assert_eq!(app.sidebar_new_button_rect().y, 1);
-        assert_eq!(ws_area.y, 2);
+        assert_eq!(ws_area.y, 1);
     }
 
     #[test]
@@ -1377,8 +1286,7 @@ rows = [[{ token = "workspace", bold = false }, { token = "agent", dim = false }
         app.active = Some(0);
         app.mode = Mode::Terminal;
         let area = Rect::new(0, 0, 26, 20);
-        app.compute_sidebar_sections(area);
-        app.view.workspace_card_areas = compute_workspace_card_areas(&app, area);
+        project_sidebar(&mut app, area);
         let first_row = app.view.workspace_card_areas[0].rect.y;
         let second_row = app.view.workspace_card_areas[1].rect.y;
         let mut terminal = Terminal::new(TestBackend::new(26, 20)).unwrap();
@@ -1422,8 +1330,7 @@ rows = [[{ token = "$hype", fg = "#abcdef", bold = true, dim = false }, "workspa
         );
 
         let area = Rect::new(0, 0, 26, 20);
-        app.compute_sidebar_sections(area);
-        app.view.workspace_card_areas = compute_workspace_card_areas(&app, area);
+        project_sidebar(&mut app, area);
         let row = app.view.workspace_card_areas[0].rect.y;
         let mut terminal = Terminal::new(TestBackend::new(26, 20)).unwrap();
         terminal
@@ -1589,17 +1496,99 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         app.workspaces = vec![Workspace::test_new("one"), Workspace::test_new("two")];
         app.sidebar_spaces.rows = vec![vec![crate::config::SpaceSidebarToken::Workspace]; 20];
         let area = Rect::new(0, 0, 20, 12);
-        app.compute_sidebar_sections(area);
+        project_sidebar(&mut app, area);
         let workspace_area = app.spaces_body();
         let body = workspace_list_body_rect(workspace_area, false);
 
         let metrics = workspace_list_scroll_metrics(&app, workspace_area);
         let (cards, _) = compute_workspace_list_areas(&app, area);
 
-        assert_eq!(metrics.viewport_rows, 1);
+        // Both the Local heading and the clipped first card occupy the stream.
+        assert_eq!(metrics.viewport_rows, 2);
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].ws_idx, 0);
-        assert_eq!(cards[0].rect.height, body.height);
+        assert_eq!(cards[0].rect.y, body.y + 1);
+        assert_eq!(cards[0].rect.height, body.height - 1);
+        assert_eq!(cards[0].rect.bottom(), body.bottom());
+        assert_eq!(metrics.max_offset_from_bottom, 2);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| render_sidebar(&app, &TerminalRuntimeRegistry::new(), frame, area))
+            .unwrap();
+        for y in cards[0].rect.y..cards[0].rect.bottom() {
+            assert!(row_text(terminal.backend().buffer(), y, area.width).contains("one"));
+        }
+        assert!(!row_text(
+            terminal.backend().buffer(),
+            cards[0].rect.bottom(),
+            area.width
+        )
+        .contains("one"));
+        for (scroll, expected_workspace) in [(1, 0), (2, 1)] {
+            app.workspace_scroll = normalized_workspace_scroll(&app, area, scroll);
+            let scrolled = compute_workspace_card_areas(&app, area);
+            assert_eq!(scrolled.len(), 1);
+            assert_eq!(scrolled[0].ws_idx, expected_workspace);
+            assert_eq!(scrolled[0].rect.y, body.y);
+            assert_eq!(scrolled[0].rect.height, body.height);
+            assert_eq!(
+                workspace_list_scroll_metrics(&app, workspace_area).viewport_rows,
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn compact_machine_header_keeps_identity_cells_and_active_color_above_scrollbar() {
+        for (content_width, expected) in [(1, "L"), (2, "▾L"), (3, "▾Lo")] {
+            for active in [false, true] {
+                let mut app = AppState::test_new();
+                app.workspaces = (0..12)
+                    .map(|n| Workspace::test_new(&format!("workspace-{n}")))
+                    .collect();
+                app.sidebar_spaces.rows = vec![vec![crate::config::SpaceSidebarToken::Workspace]];
+                app.sidebar_spaces.row_gap = 0;
+                app.sidebar_collapsed = true;
+                app.active = active.then_some(0);
+                let area = Rect::new(0, 0, content_width + 1, 5);
+                project_sidebar(&mut app, area);
+                let geometry = &app.view.machine_geometry;
+                let header = &geometry.rows[0];
+                assert_eq!(header.rect.width, content_width);
+                assert!(matches!(
+                    geometry.hit(header.rect.right() - 1, header.rect.y),
+                    Some(machines::RowKind::Header { .. })
+                ));
+                let mut terminal =
+                    Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+                terminal
+                    .draw(|frame| {
+                        render_sidebar(&app, &TerminalRuntimeRegistry::new(), frame, area)
+                    })
+                    .unwrap();
+                assert_eq!(
+                    row_text(terminal.backend().buffer(), header.rect.y, content_width),
+                    expected
+                );
+                assert_eq!(
+                    terminal.backend().buffer()[(header.rect.x, header.rect.y)].fg,
+                    if active {
+                        app.palette.accent
+                    } else {
+                        app.palette.overlay0
+                    }
+                );
+                let track = workspace_list_scrollbar_rect(&app, app.spaces_body());
+                assert_eq!(track.is_some(), content_width > 1);
+                if let Some(track) = track {
+                    assert_eq!(geometry.rows[1].rect.right(), track.x);
+                    assert_eq!(
+                        terminal.backend().buffer()[(track.x, header.rect.bottom())].symbol(),
+                        "▕"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1724,11 +1713,8 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         app.active = Some(0);
         app.selected = 0;
         app.mode = Mode::Terminal;
-        app.view.workspace_card_areas = vec![crate::app::state::WorkspaceCardArea {
-            ws_idx: 0,
-            rect: Rect::new(0, 1, 15, 2),
-            indented: false,
-        }];
+        project_sidebar(&mut app, Rect::new(0, 0, 15, 6));
+        assert_eq!(app.view.workspace_card_areas.len(), 1);
 
         let mut terminal = Terminal::new(TestBackend::new(15, 6)).expect("test terminal");
         let runtimes = crate::terminal::TerminalRuntimeRegistry::new();
@@ -1738,6 +1724,8 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
                 render_workspace_list(&app, &runtimes, frame, Rect::new(0, 0, 15, 6), false)
             })
             .expect("workspace list should render");
+        let card = app.view.workspace_card_areas[0];
+        assert!(row_text(terminal.backend().buffer(), card.rect.y, 15).contains("repo"));
     }
 
     fn workspace_with_worktree_space(
@@ -1817,8 +1805,16 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
             spacious[2].rect.y + spacious[2].rect.height + 2
         );
         let spacious_metrics = workspace_list_scroll_metrics(&app, Rect::new(0, 0, 30, 2));
-        assert_eq!(spacious_metrics.viewport_rows, 1);
-        assert_eq!(spacious_metrics.max_offset_from_bottom, 3);
+        // The two-line viewport holds Local + parent; the trailing parent gap
+        // consumes the remaining budget only after both entries are visible.
+        assert_eq!(spacious_metrics.viewport_rows, 2);
+        assert_eq!(spacious_metrics.max_offset_from_bottom, 4);
+        app.workspace_scroll = 1;
+        assert_eq!(
+            workspace_list_scroll_metrics(&app, Rect::new(0, 0, 30, 2)).viewport_rows,
+            1
+        );
+        app.workspace_scroll = 0;
 
         app.sidebar_spaces.row_gap = 0;
         let (packed, _) = compute_workspace_list_areas(&app, Rect::new(0, 0, 30, 30));
@@ -1827,7 +1823,12 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
             .all(|pair| pair[1].rect.y == pair[0].rect.y + pair[0].rect.height));
         let packed_metrics = workspace_list_scroll_metrics(&app, Rect::new(0, 0, 30, 2));
         assert_eq!(packed_metrics.viewport_rows, 2);
-        assert_eq!(packed_metrics.max_offset_from_bottom, 2);
+        assert_eq!(packed_metrics.max_offset_from_bottom, 3);
+        app.workspace_scroll = 1;
+        assert_eq!(
+            workspace_list_scroll_metrics(&app, Rect::new(0, 0, 30, 2)).viewport_rows,
+            2
+        );
     }
 
     #[test]
@@ -1841,8 +1842,7 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         app.sidebar_spaces.rows = vec![vec![crate::config::SpaceSidebarToken::Workspace]];
         app.sidebar_spaces.row_gap = 0;
         let area = Rect::new(0, 0, 30, 20);
-        app.compute_sidebar_sections(area);
-        app.view.workspace_card_areas = compute_workspace_card_areas(&app, area);
+        project_sidebar(&mut app, area);
         let list_area = app.spaces_body();
         let indicator_row = workspace_drop_indicator_row(&app, list_area, 0, 2).unwrap();
         assert_eq!(indicator_row, app.view.workspace_card_areas[1].rect.y);
@@ -1936,8 +1936,11 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         let metrics = workspace_list_scroll_metrics(&app, ws_area);
 
         assert_eq!(metrics.viewport_rows, 1);
-        assert_eq!(metrics.max_offset_from_bottom, 1);
-        assert_eq!(metrics.offset_from_bottom, 1);
+        // Local + parent + notes are three display entries. The collapsed
+        // worktree child contributes no entry, but the machine heading does.
+        assert_eq!(workspace_list_entries(&app).len(), 2);
+        assert_eq!(metrics.max_offset_from_bottom, 2);
+        assert_eq!(metrics.offset_from_bottom, 2);
     }
 
     #[test]
@@ -1948,14 +1951,30 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
             workspace_with_worktree_space("issue", Some("repo-key"), "/repo/kitsune-issue"),
             Workspace::test_new("notes"),
         ];
-        app.collapsed_space_keys.insert("repo-key".into());
         app.active = None;
         app.mode = Mode::Terminal;
-        app.workspace_scroll = 1;
+        app.sidebar_spaces.rows = vec![vec![crate::config::SpaceSidebarToken::Workspace]];
+        app.sidebar_spaces.row_gap = 0;
 
-        app.compute_sidebar_sections(Rect::new(0, 0, 30, 12));
-        let (cards, headers) = compute_workspace_list_areas(&app, Rect::new(0, 0, 30, 12));
+        // A one-row native viewport makes each offset observable: heading,
+        // parent, child, then notes. Offsets are stream entries, not raw indices.
+        let area = Rect::new(0, 0, 30, 3);
+        app.compute_sidebar_sections(area);
+        assert_eq!(app.spaces_body().height, 1);
+        assert!(compute_workspace_card_areas(&app, area).is_empty());
+        for (scroll, expected_workspace) in [(1, 0), (2, 1), (3, 2)] {
+            app.workspace_scroll = normalized_workspace_scroll(&app, area, scroll);
+            assert_eq!(app.workspace_scroll, scroll);
+            let (cards, headers) = compute_workspace_list_areas(&app, area);
+            assert!(headers.is_empty());
+            assert_eq!(cards.len(), 1);
+            assert_eq!(cards[0].ws_idx, expected_workspace);
+            assert_eq!(cards[0].indented, expected_workspace == 1);
+        }
 
+        app.collapsed_space_keys.insert("repo-key".into());
+        app.workspace_scroll = normalized_workspace_scroll(&app, area, 2);
+        let (cards, headers) = compute_workspace_list_areas(&app, area);
         assert!(headers.is_empty());
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].ws_idx, 2);

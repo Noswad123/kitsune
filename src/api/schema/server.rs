@@ -18,4 +18,7 @@ pub struct ServerCapabilities {
     pub live_handoff: bool,
     #[serde(default)]
     pub detached_server_daemon: bool,
+    /// Supports explicit embedded-app clients with shared session focus.
+    #[serde(default)]
+    pub embedded_app: bool,
 }

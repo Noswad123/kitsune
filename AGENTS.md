@@ -158,11 +158,17 @@ When updating libghostty-vt, check every active patch in `vendor/libghostty-vt.p
 ## Docs
 
 Kitsune no longer carries Herdr's public website, versioned website docs, or
-website release machinery. Keep durable project notes in root docs or
-`.local/prd/` as appropriate, and keep the bundled API schema under
+website release machinery. Keep durable technical documentation in root docs,
+and keep the bundled API schema under
 `docs/next/api/` because `kitsune api schema` embeds it.
 
-Put local PRDs, planning notes, and exploratory specs under `.local/prd/`; `.local/` is ignored and locally controlled.
+Use the user's project ticket system for plans, delivery breakdowns, exploratory
+work, status, and acceptance. On JD's workstation, the canonical Kitsune project
+is `~/Projects/darkness/Projects/planning/kitsune/hub.md`; follow that vault's
+ticket conventions and keep one owning record per ticket. Do not create or
+maintain plans under `.local/prd/`. If the ticket system is unavailable, ask for
+the intended location rather than creating another planning ledger. These ticket
+paths are workstation-local; other contributors use their designated tracker.
 
 ## Commit Style
 

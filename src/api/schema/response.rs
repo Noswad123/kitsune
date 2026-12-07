@@ -38,6 +38,13 @@ pub struct ErrorBody {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseResult {
+    RuntimeDescription {
+        runtime: Box<super::RuntimeDescription>,
+    },
+    RuntimeWorkspaceFocused {
+        incarnation: String,
+        workspace_id: String,
+    },
     TerminalInspected {
         terminal_id: String,
         runtime_generation: Option<String>,

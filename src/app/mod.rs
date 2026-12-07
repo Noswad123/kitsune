@@ -491,6 +491,9 @@ impl App {
         let (theme_palette, theme_name) = resolve_effective_theme(&theme_runtime, None);
 
         let mut state = AppState {
+            runtime_incarnation: uuid::Uuid::new_v4().to_string(),
+            runtime_session: crate::session::active_name()
+                .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.into()),
             external_agent_management: crate::config::external_agent_management(),
             annotations: crate::annotations::AnnotationState::new(
                 config.annotations.sources.clone(),
@@ -550,6 +553,8 @@ impl App {
             navigate_help_visible: false,
             copy_mode: None,
             workspace_scroll: 0,
+            machine_inventories: Vec::new(),
+            machine_presentation: Default::default(),
             agent_panel_scroll: 0,
             integration_views: crate::integration_views::IntegrationViewsState::new(
                 config.integrations.sources.clone(),
@@ -570,6 +575,7 @@ impl App {
                 layout: state::ViewLayout::Desktop,
                 sidebar_rect: Rect::default(),
                 workspace_card_areas: Vec::new(),
+                machine_geometry: Default::default(),
                 tab_bar_rect: Rect::default(),
                 tab_hit_areas: Vec::new(),
                 tab_scroll_left_hit_area: Rect::default(),
@@ -602,6 +608,7 @@ impl App {
             mobile_width_threshold: config.ui.mobile_width_threshold,
             sidebar_width_source,
             sidebar_width_auto: false,
+            embedded_app: false,
             sidebar_collapsed: config.ui.sidebar_start_collapsed,
             sidebar_collapsed_mode: config.ui.sidebar_collapsed_mode,
             agent_panel_sort,

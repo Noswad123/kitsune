@@ -52,6 +52,81 @@ pub(crate) fn configure_background_command(command: &mut std::process::Command) 
     configure_background_command_platform(command);
 }
 
+/// Owns a dedicated child process group, including cleanup after direct-child exit.
+pub(crate) struct OwnedProcessGroup {
+    pub(crate) child: std::process::Child,
+    group_id: Option<u32>,
+}
+
+impl OwnedProcessGroup {
+    pub(crate) fn spawn(command: &mut std::process::Command) -> std::io::Result<Self> {
+        configure_owned_process_group(command)?;
+        let child = command.spawn()?;
+        Ok(Self {
+            group_id: Some(child.id()),
+            child,
+        })
+    }
+
+    pub(crate) fn has_exited(&self) -> std::io::Result<bool> {
+        owned_child_has_exited(self.child.id())
+    }
+
+    fn terminate(&mut self) {
+        if let Some(group_id) = self.group_id.take() {
+            terminate_owned_process_group(group_id);
+        }
+    }
+
+    pub(crate) fn finish(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        // Signal before reaping: a zombie leader pins the group ID until cleanup.
+        self.terminate();
+        self.child.wait()
+    }
+}
+
+impl Drop for OwnedProcessGroup {
+    fn drop(&mut self) {
+        self.terminate();
+        // Reaping can outlast an execution deadline under OS-level stalls.
+        if let Err(error) = self.child.wait() {
+            tracing::warn!(%error, "could not reap owned child process");
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) fn configure_owned_process_group(
+    _command: &mut std::process::Command,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "bounded child control is unsupported on this platform",
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) fn terminate_owned_process_group(_group_id: u32) {}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) fn owned_child_has_exited(_pid: u32) -> std::io::Result<bool> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "non-reaping child observation is unsupported on this platform",
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) fn nonblocking_child_pipes(
+    _stdout: &std::process::ChildStdout,
+    _stderr: &std::process::ChildStderr,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "nonblocking child pipes are unsupported on this platform",
+    ))
+}
+
 #[cfg(not(windows))]
 fn configure_background_command_platform(_command: &mut std::process::Command) {}
 

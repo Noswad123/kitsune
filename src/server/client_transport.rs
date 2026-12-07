@@ -291,6 +291,7 @@ pub(crate) enum ServerEvent {
         render_encoding: RenderEncoding,
         keybindings: Option<Box<crate::config::LiveKeybindConfig>>,
         direct_attach_requested: bool,
+        embedded_app: bool,
         writer: ClientWriter,
     },
     /// A client sent an input message.
@@ -477,6 +478,7 @@ pub(crate) fn handle_client_handshake(
         render_encoding,
         keybindings,
         direct_attach_requested,
+        embedded_app,
     ) = match hello {
         ClientMessage::Hello {
             version,
@@ -503,7 +505,14 @@ pub(crate) fn handle_client_handshake(
                 }
             }
 
-            let keybindings = match parse_client_keybindings(keybindings) {
+            // Embedded apps always use server bindings, including when a caller
+            // supplies a local profile. Do not parse or install that profile.
+            let embedded_app = launch_mode == ClientLaunchMode::EmbeddedApp;
+            let keybindings = match parse_client_keybindings(if embedded_app {
+                ClientKeybindings::Server
+            } else {
+                keybindings
+            }) {
                 Ok(keybindings) => keybindings,
                 Err(error) => {
                     let welcome = ServerMessage::Welcome {
@@ -526,6 +535,7 @@ pub(crate) fn handle_client_handshake(
                 requested_encoding,
                 keybindings,
                 launch_mode == ClientLaunchMode::TerminalAttach,
+                embedded_app,
             )
         }
         _ => {
@@ -580,6 +590,7 @@ pub(crate) fn handle_client_handshake(
         render_encoding,
         keybindings,
         direct_attach_requested,
+        embedded_app,
         writer,
     });
 
@@ -1154,6 +1165,7 @@ new_tab = "ctrl+notakey"
                 render_encoding,
                 keybindings,
                 direct_attach_requested,
+                embedded_app,
                 writer,
             } => {
                 assert_eq!(client_id, 42);
@@ -1162,6 +1174,7 @@ new_tab = "ctrl+notakey"
                 assert_eq!(render_encoding, RenderEncoding::TerminalAnsi);
                 assert!(keybindings.is_none());
                 assert!(!direct_attach_requested);
+                assert!(!embedded_app);
                 drop(writer);
             }
             other => panic!("expected ClientConnected, got {other:?}"),
@@ -1173,6 +1186,61 @@ new_tab = "ctrl+notakey"
             .join()
             .expect("handshake thread join")
             .expect("handshake thread result");
+    }
+
+    #[test]
+    fn embedded_handshake_ignores_even_invalid_local_keybindings() {
+        let (mut client_stream, server_stream, _path) =
+            local_stream_pair("client-handshake-embedded");
+        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
+        let should_quit = Arc::new(AtomicBool::new(false));
+        let handshake_quit = should_quit.clone();
+        let handle = std::thread::spawn(move || {
+            handle_client_handshake(server_stream, 42, &server_event_tx, &handshake_quit)
+        });
+        protocol::write_message(
+            &mut client_stream,
+            &ClientMessage::Hello {
+                version: PROTOCOL_VERSION,
+                cols: 44,
+                rows: 12,
+                cell_width_px: 8,
+                cell_height_px: 16,
+                requested_encoding: RenderEncoding::SemanticFrame,
+                keybindings: ClientKeybindings::Local {
+                    keys_toml: "not valid TOML [".into(),
+                },
+                launch_mode: ClientLaunchMode::EmbeddedApp,
+            },
+        )
+        .expect("write hello");
+        let welcome: ServerMessage =
+            protocol::read_message(&mut client_stream, MAX_FRAME_SIZE).expect("read welcome");
+        assert!(matches!(
+            welcome,
+            ServerMessage::Welcome { error: None, .. }
+        ));
+        match server_event_rx.blocking_recv().expect("connected event") {
+            ServerEvent::ClientConnected {
+                embedded_app,
+                direct_attach_requested,
+                keybindings,
+                writer,
+                ..
+            } => {
+                assert!(embedded_app);
+                assert!(!direct_attach_requested);
+                assert!(keybindings.is_none());
+                drop(writer);
+            }
+            other => panic!("expected ClientConnected, got {other:?}"),
+        }
+        drop(client_stream);
+        should_quit.store(true, Ordering::Release);
+        handle
+            .join()
+            .expect("handshake join")
+            .expect("handshake result");
     }
 
     #[test]

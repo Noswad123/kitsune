@@ -1,3 +1,5 @@
+pub(crate) mod control;
+
 #[cfg(unix)]
 mod unix;
 

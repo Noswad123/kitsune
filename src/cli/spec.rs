@@ -30,6 +30,7 @@ pub(super) fn command() -> Command {
         .subcommand(config_command())
         .subcommand(server_command())
         .subcommand(api_command())
+        .subcommand(remote_command())
         .subcommand(workspace_command())
         .subcommand(worktree_command())
         .subcommand(tab_command())
@@ -152,15 +153,77 @@ fn server_command() -> Command {
         )
 }
 
-fn api_command() -> Command {
+pub(super) fn api_command() -> Command {
     Command::new("api")
         .about("Inspect socket API metadata and live runtime state")
         .subcommand(Command::new("snapshot").about("Print the live session snapshot"))
+        .subcommand(
+            Command::new("describe")
+                .about("Print runtime identity and workspace inventory as JSON"),
+        )
+        .subcommand(
+            Command::new("focus-workspace")
+                .about("Focus an exact workspace ID in the expected runtime")
+                .arg(
+                    required("workspace_id", "WORKSPACE_ID")
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                        .help("Exact discovered workspace ID; no names, positions, or aliases"),
+                )
+                .arg(
+                    option("expected-incarnation", "TOKEN")
+                        .required(true)
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                        .help("Runtime incarnation returned by api describe"),
+                ),
+        )
         .subcommand(
             Command::new("schema")
                 .about("Print or write the bundled API schema")
                 .arg(json_flag())
                 .arg(path_option("output", "PATH")),
+        )
+}
+
+pub(super) fn remote_command() -> Command {
+    let endpoint = |command: Command| {
+        command
+            .arg(
+                required("target", "TARGET")
+                    .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                    .help("SSH destination or configured host alias"),
+            )
+            .arg(
+                option("session", "NAME")
+                    .required(true)
+                    .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                    .help("Explicit remote session; never inherited from the local session"),
+            )
+            .arg(
+                option("binary", "PROGRAM")
+                    .default_value("kitsune")
+                    .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                    .help("One remote executable, not a shell fragment"),
+            )
+    };
+    Command::new("remote")
+        .about("Run bounded one-shot SSH runtime control (JSON output)")
+        .disable_help_subcommand(true)
+        .subcommand_required(true)
+        .subcommand(endpoint(
+            Command::new("describe").about("Describe an existing remote runtime as JSON"),
+        ))
+        .subcommand(
+            endpoint(Command::new("focus-workspace").about("Focus an exact remote workspace ID"))
+                .arg(
+                    required("workspace_id", "WORKSPACE_ID")
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new()),
+                )
+                .arg(
+                    option("expected-incarnation", "TOKEN")
+                        .required(true)
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                        .help("Exact runtime incarnation returned by remote describe"),
+                ),
         )
 }
 
@@ -939,6 +1002,27 @@ mod tests {
     }
 
     #[test]
+    fn remote_selection_is_required_per_operation_not_inherited_from_root() {
+        let command = super::command();
+        assert!(!option_arg(&command, "session").is_global_set());
+        for operation in ["describe", "focus-workspace"] {
+            let operation = command_path(&command, &["remote", operation]);
+            assert!(option_arg(operation, "session").is_required_set());
+            assert!(!has_option(operation, "json"));
+        }
+        assert!(super::command()
+            .try_get_matches_from([
+                crate::product::CLI_NAME,
+                "--session",
+                "local",
+                "remote",
+                "describe",
+                "target",
+            ])
+            .is_err());
+    }
+
+    #[test]
     fn every_spec_subcommand_renders_short_and_long_help() {
         let mut paths = Vec::new();
         collect_subcommand_paths(&super::command(), &mut Vec::new(), &mut paths);
@@ -1010,6 +1094,10 @@ mod tests {
     #[test]
     fn spec_marks_runtime_required_options_as_required() {
         for (path, options) in [
+            (
+                &["api", "focus-workspace"][..],
+                &["expected-incarnation"][..],
+            ),
             (&["workspace", "report-metadata"][..], &["source"][..]),
             (&["pane", "neighbor"][..], &["direction"][..]),
             (&["pane", "focus"][..], &["direction"][..]),

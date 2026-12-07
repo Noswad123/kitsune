@@ -131,6 +131,10 @@ impl App {
             return;
         }
 
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+            self.state.reveal_local_machine();
+        }
+
         if self
             .state
             .keybinds
@@ -138,6 +142,7 @@ impl App {
             .workspace_up
             .matches_direct_key(raw_key)
         {
+            self.state.reveal_local_machine();
             self.state.move_selected_workspace_by_visible_delta(-1);
             return;
         }
@@ -148,6 +153,7 @@ impl App {
             .workspace_down
             .matches_direct_key(raw_key)
         {
+            self.state.reveal_local_machine();
             self.state.move_selected_workspace_by_visible_delta(1);
             return;
         }
@@ -556,6 +562,7 @@ impl App {
                 }
             }
             NavigateAction::SwitchWorkspace(idx) => {
+                self.state.reveal_local_machine();
                 if let Some(ws_idx) = self.state.workspace_at_visible_position(idx) {
                     self.focus_workspace_idx_via_api(ws_idx);
                     leave_navigate_mode(&mut self.state);
@@ -690,6 +697,9 @@ impl App {
             }
             NavigateAction::EnterResizeMode => self.state.mode = Mode::Resize,
             NavigateAction::ToggleSidebar => {
+                if self.state.embedded_app {
+                    return;
+                }
                 self.state.integration_views_displayed = None;
                 self.state.sidebar_collapsed = !self.state.sidebar_collapsed;
                 leave_navigate_mode(&mut self.state);
@@ -1002,7 +1012,8 @@ impl App {
         Some((ws_idx, focused.id, target))
     }
 
-    fn relative_visible_workspace(&self, delta: isize) -> Option<usize> {
+    fn relative_visible_workspace(&mut self, delta: isize) -> Option<usize> {
+        self.state.reveal_local_machine();
         let order = self.state.visible_workspace_order();
         if order.is_empty() {
             return None;
@@ -1627,6 +1638,7 @@ pub(super) fn handle_navigate_reserved_key(state: &mut AppState, key: TerminalKe
         match code {
             KeyCode::Enter => {
                 if !state.workspaces.is_empty() {
+                    state.reveal_local_machine();
                     state.switch_workspace(state.selected);
                     leave_navigate_mode(state);
                 }
@@ -1634,6 +1646,7 @@ pub(super) fn handle_navigate_reserved_key(state: &mut AppState, key: TerminalKe
             }
             KeyCode::Char(c @ '1'..='9') => {
                 let idx = (c as usize) - ('1' as usize);
+                state.reveal_local_machine();
                 if let Some(ws_idx) = state.workspace_at_visible_position(idx) {
                     state.switch_workspace(ws_idx);
                     leave_navigate_mode(state);
@@ -1661,6 +1674,7 @@ pub(super) fn handle_navigate_reserved_key(state: &mut AppState, key: TerminalKe
     }
 
     if state.keybinds.navigate.workspace_up.matches_direct_key(key) {
+        state.reveal_local_machine();
         state.move_selected_workspace_by_visible_delta(-1);
         return true;
     }
@@ -1670,6 +1684,7 @@ pub(super) fn handle_navigate_reserved_key(state: &mut AppState, key: TerminalKe
         .workspace_down
         .matches_direct_key(key)
     {
+        state.reveal_local_machine();
         state.move_selected_workspace_by_visible_delta(1);
         return true;
     }
@@ -2072,6 +2087,7 @@ pub(super) fn execute_navigate_action_in_context(
             }
         }
         NavigateAction::SwitchWorkspace(idx) => {
+            state.reveal_local_machine();
             if let Some(ws_idx) = state.workspace_at_visible_position(idx) {
                 state.switch_workspace(ws_idx);
                 leave_navigate_mode(state);
@@ -2179,6 +2195,9 @@ pub(super) fn execute_navigate_action_in_context(
         }
         NavigateAction::EnterResizeMode => state.mode = Mode::Resize,
         NavigateAction::ToggleSidebar => {
+            if state.embedded_app {
+                return;
+            }
             state.integration_views_displayed = None;
             state.sidebar_collapsed = !state.sidebar_collapsed;
             leave_navigate_mode(state);
@@ -2367,6 +2386,100 @@ mod tests {
         app.state.active = (!app.state.workspaces.is_empty()).then_some(0);
         app.state.selected = 0;
         app
+    }
+
+    #[test]
+    fn explicit_local_keyboard_navigation_reveals_fold_but_render_does_not() {
+        let mut app = app_with_test_workspaces(&["one", "two"]);
+        app.state.mode = Mode::Navigate;
+        app.state
+            .collapsed_sidebar_sections
+            .insert(crate::ui::SectionId::Spaces);
+        crate::ui::compute_view(&mut app.state, ratatui::layout::Rect::new(0, 0, 106, 24));
+        assert!(app.state.visible_workspace_order().is_empty());
+        assert!(app.state.workspace_at_visible_position(0).is_none());
+        assert!(app.state.view.workspace_card_areas.is_empty());
+        let active = app.state.active;
+        app.handle_navigate_key(TerminalKey::from(KeyEvent::new(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        )));
+        assert!(!app
+            .state
+            .collapsed_sidebar_sections
+            .contains(&crate::ui::SectionId::Spaces));
+        assert_eq!(app.state.active, active);
+        assert_eq!(app.state.selected, 1);
+        app.state
+            .collapsed_sidebar_sections
+            .insert(crate::ui::SectionId::Spaces);
+        app.execute_tui_navigate_action(
+            NavigateAction::SwitchWorkspace(1),
+            ActionContext::Navigate,
+        );
+        assert_eq!(app.state.active, Some(1));
+        assert!(!app
+            .state
+            .collapsed_sidebar_sections
+            .contains(&crate::ui::SectionId::Spaces));
+    }
+
+    #[test]
+    fn explicit_workspace_keyboard_action_returns_from_overflow_peers_and_scrolls_to_destination() {
+        for compact in [false, true] {
+            let mut app = app_with_test_workspaces(&["one", "two", "three"]);
+            app.state.sidebar_collapsed = compact;
+            app.state
+                .integration_views
+                .reconfigure((0..8).map(|n| format!("peer{n}")).collect())
+                .unwrap();
+            app.state.mode = Mode::Navigate;
+            let area = ratatui::layout::Rect::new(0, 0, 106, 4);
+            super::super::display_mouse_test_view(&mut app, area);
+            for _ in 0..8 {
+                let menu = app.state.sidebar_sections.menu;
+                app.handle_mouse(super::super::mouse(
+                    crossterm::event::MouseEventKind::ScrollDown,
+                    menu.x,
+                    menu.y,
+                ));
+                super::super::display_mouse_test_view(&mut app, area);
+            }
+            assert_eq!(app.state.sidebar_section_offset, 8);
+            assert_eq!(
+                app.state.sidebar_section_focus,
+                crate::ui::SectionId::Integration("peer7".into())
+            );
+            assert!(app.state.view.workspace_card_areas.is_empty());
+            app.state
+                .collapsed_sidebar_sections
+                .insert(crate::ui::SectionId::Spaces);
+            crate::ui::compute_view(&mut app.state, area);
+            assert_eq!(
+                app.state.sidebar_section_offset, 8,
+                "projection never reveals Local"
+            );
+            app.handle_navigate_key(TerminalKey::new(KeyCode::Char('3'), KeyModifiers::NONE));
+            assert_eq!(app.state.active, Some(2));
+            assert_eq!(app.state.selected, 2);
+            assert_eq!(app.state.sidebar_section_offset, 0);
+            assert_eq!(
+                app.state.sidebar_section_focus,
+                crate::ui::SectionId::Spaces
+            );
+            assert!(!app
+                .state
+                .collapsed_sidebar_sections
+                .contains(&crate::ui::SectionId::Spaces));
+            super::super::display_mouse_test_view(&mut app, area);
+            assert!(app
+                .state
+                .view
+                .workspace_card_areas
+                .iter()
+                .any(|card| card.ws_idx == 2));
+            assert_eq!(app.state.sidebar_collapsed, compact);
+        }
     }
 
     fn env_last_value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -2808,6 +2921,23 @@ mod tests {
 
         assert_eq!(state.active, Some(2));
         assert_eq!(state.selected, 2);
+    }
+
+    #[test]
+    fn embedded_sidebar_toggle_preserves_preference_and_mode() {
+        for collapsed in [false, true] {
+            let mut state = state_with_workspaces(&["test"]);
+            state.embedded_app = true;
+            state.sidebar_collapsed = collapsed;
+            state.keybinds.toggle_sidebar = crate::config::ActionKeybinds::prefix("g");
+            let mode = state.mode;
+            handle_navigate_key(
+                &mut state,
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::empty()),
+            );
+            assert_eq!(state.sidebar_collapsed, collapsed);
+            assert_eq!(state.mode, mode);
+        }
     }
 
     #[test]

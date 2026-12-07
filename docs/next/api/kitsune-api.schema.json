@@ -3321,6 +3321,21 @@
           ],
           "type": "string"
         },
+        "RuntimeFocusWorkspaceParams": {
+          "properties": {
+            "expected_incarnation": {
+              "type": "string"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "expected_incarnation",
+            "workspace_id"
+          ],
+          "type": "object"
+        },
         "ServerLiveHandoffParams": {
           "properties": {
             "expected_protocol": {
@@ -4293,6 +4308,38 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "runtime.describe",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "runtime.focus_workspace",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/RuntimeFocusWorkspaceParams"
             }
           },
           "required": [
@@ -7699,6 +7746,42 @@
           "oneOf": [
             {
               "properties": {
+                "runtime": {
+                  "$ref": "#/schemas/success_response/$defs/RuntimeDescription"
+                },
+                "type": {
+                  "const": "runtime_description",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "runtime"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "incarnation": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "runtime_workspace_focused",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "incarnation",
+                "workspace_id"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
                 "availability": {
                   "$ref": "#/schemas/success_response/$defs/TerminalAvailability"
                 },
@@ -8800,10 +8883,111 @@
             }
           ]
         },
+        "RuntimeControlDescriptor": {
+          "properties": {
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "version"
+          ],
+          "type": "object"
+        },
+        "RuntimeDescription": {
+          "properties": {
+            "focused_workspace_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "incarnation": {
+              "type": "string"
+            },
+            "protocol": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "runtime_control": {
+              "$ref": "#/schemas/success_response/$defs/RuntimeControlDescriptor"
+            },
+            "session": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            },
+            "workspaces": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/RuntimeWorkspaceInfo"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "runtime_control",
+            "incarnation",
+            "session",
+            "version",
+            "protocol",
+            "workspaces"
+          ],
+          "type": "object"
+        },
+        "RuntimeWorkspaceInfo": {
+          "properties": {
+            "git_branch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "label": {
+              "type": "string"
+            },
+            "tokens": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "maxProperties": 32,
+              "propertyNames": {
+                "pattern": "^[A-Za-z0-9_-]{1,32}$"
+              },
+              "type": "object"
+            },
+            "workspace_id": {
+              "type": "string"
+            },
+            "worktree": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/WorkspaceWorktreeInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "workspace_id",
+            "label"
+          ],
+          "type": "object"
+        },
         "ServerCapabilities": {
           "properties": {
             "detached_server_daemon": {
               "default": false,
+              "type": "boolean"
+            },
+            "embedded_app": {
+              "default": false,
+              "description": "Supports explicit embedded-app clients with shared session focus.",
               "type": "boolean"
             },
             "live_handoff": {

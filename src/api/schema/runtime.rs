@@ -1,0 +1,129 @@
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+/// Compatibility contract for neutral runtime discovery and checked workspace focus.
+pub const RUNTIME_CONTROL_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RuntimeControlDescriptor {
+    pub version: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RuntimeDescription {
+    pub runtime_control: RuntimeControlDescriptor,
+    pub incarnation: String,
+    pub session: String,
+    pub version: String,
+    pub protocol: u32,
+    pub focused_workspace_id: Option<String>,
+    pub workspaces: Vec<RuntimeWorkspaceInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RuntimeWorkspaceInfo {
+    pub workspace_id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[schemars(schema_with = "super::common::metadata_token_values_schema")]
+    pub tokens: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<super::WorkspaceWorktreeInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RuntimeFocusWorkspaceParams {
+    pub expected_incarnation: String,
+    pub workspace_id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::schema::{EmptyParams, Method, Request, ResponseResult};
+    use serde_json::json;
+
+    #[test]
+    fn runtime_methods_and_responses_have_public_wire_names() {
+        let describe = Request {
+            id: "describe".into(),
+            method: Method::RuntimeDescribe(EmptyParams::default()),
+        };
+        assert_eq!(
+            serde_json::to_value(&describe).unwrap(),
+            json!({
+                "id":"describe", "method":"runtime.describe", "params":{}
+            })
+        );
+        let focus = json!({"id":"focus", "method":"runtime.focus_workspace",
+            "params":{"expected_incarnation":"opaque", "workspace_id":" 1 "}});
+        let request: Request = serde_json::from_value(focus.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), focus);
+        let runtime = RuntimeDescription {
+            runtime_control: RuntimeControlDescriptor {
+                version: RUNTIME_CONTROL_VERSION,
+            },
+            incarnation: "opaque".into(),
+            session: "default".into(),
+            version: "test-build".into(),
+            protocol: crate::protocol::PROTOCOL_VERSION,
+            focused_workspace_id: None,
+            workspaces: Vec::new(),
+        };
+        let response = ResponseResult::RuntimeDescription {
+            runtime: Box::new(runtime),
+        };
+        let encoded = serde_json::to_value(&response).unwrap();
+        assert_eq!(encoded["type"], "runtime_description");
+        assert!(encoded["runtime"]
+            .as_object()
+            .unwrap()
+            .contains_key("focused_workspace_id"));
+        assert_eq!(
+            serde_json::from_value::<ResponseResult>(encoded).unwrap(),
+            response
+        );
+        let focused = ResponseResult::RuntimeWorkspaceFocused {
+            incarnation: "opaque".into(),
+            workspace_id: "exact".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(focused).unwrap(),
+            json!({
+                "type":"runtime_workspace_focused", "incarnation":"opaque", "workspace_id":"exact"
+            })
+        );
+    }
+
+    #[test]
+    fn runtime_focus_fence_and_target_are_required_in_serde_and_schema() {
+        for params in [
+            json!({}),
+            json!({"workspace_id":"w1"}),
+            json!({"expected_incarnation":"e"}),
+        ] {
+            assert!(serde_json::from_value::<Request>(json!({
+                "id":"focus", "method":"runtime.focus_workspace", "params":params
+            }))
+            .is_err());
+        }
+        let schema =
+            serde_json::to_value(schemars::schema_for!(RuntimeFocusWorkspaceParams)).unwrap();
+        let required = schema["required"].as_array().unwrap();
+        assert!(required.contains(&json!("expected_incarnation")));
+        assert!(required.contains(&json!("workspace_id")));
+        let request_schema = serde_json::to_string(&schemars::schema_for!(Request)).unwrap();
+        assert!(request_schema.contains("runtime.describe"));
+        assert!(request_schema.contains("runtime.focus_workspace"));
+        let response_schema =
+            serde_json::to_string(&schemars::schema_for!(ResponseResult)).unwrap();
+        assert!(response_schema.contains("runtime_description"));
+        assert!(response_schema.contains("runtime_workspace_focused"));
+        let inventory_schema =
+            serde_json::to_string(&schemars::schema_for!(RuntimeWorkspaceInfo)).unwrap();
+        assert!(!inventory_schema.contains("agent_status"));
+    }
+}

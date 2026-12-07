@@ -623,7 +623,7 @@ impl HeadlessServer {
                 needs_graphics_render = false;
             }
 
-            if latest_app_client(&self.clients).is_some() && self.app.ensure_default_workspace() {
+            if self.ensure_default_workspace_for_app_clients() {
                 needs_render = true;
                 needs_full_render = true;
                 needs_graphics_render = false;
@@ -775,6 +775,10 @@ impl HeadlessServer {
 
         info!("headless server exiting");
         Ok(())
+    }
+
+    fn ensure_default_workspace_for_app_clients(&mut self) -> bool {
+        latest_app_client(&self.clients).is_some() && self.app.ensure_default_workspace()
     }
 
     fn handle_deferred_requests_headless(&mut self) -> bool {
@@ -996,6 +1000,7 @@ impl HeadlessServer {
 
     fn sync_foreground_client_state(&mut self) {
         let Some(client_id) = self.foreground_client_id else {
+            self.app.state.embedded_app = false;
             self.effective_size = (MIN_COLS, MIN_ROWS);
             self.app.state.outer_terminal_focus = None;
             self.app.state.host_cell_size = crate::kitty_graphics::HostCellSize::default();
@@ -1006,6 +1011,7 @@ impl HeadlessServer {
         };
         let Some(client) = self.clients.get(&client_id) else {
             self.set_foreground_client_id(None);
+            self.app.state.embedded_app = false;
             self.effective_size = (MIN_COLS, MIN_ROWS);
             self.app.state.outer_terminal_focus = None;
             self.app.state.host_cell_size = crate::kitty_graphics::HostCellSize::default();
@@ -1025,14 +1031,17 @@ impl HeadlessServer {
         let host_terminal_theme = client.host_terminal_theme;
         let host_terminal_appearance = client.host_terminal_appearance;
         let host_terminal_appearance_explicit = client.host_terminal_appearance_explicit;
-        let uses_local_keybindings = client.keybindings.is_some();
+        let embedded_app = client.embedded_app;
+        let uses_local_keybindings = !embedded_app && client.keybindings.is_some();
         let keybindings = client
             .keybindings
             .as_deref()
+            .filter(|_| !embedded_app)
             .unwrap_or(&self.server_keybindings)
             .clone();
 
         self.effective_size = terminal_size;
+        self.app.state.embedded_app = embedded_app;
         self.app.state.outer_terminal_focus = outer_terminal_focus;
         self.app.state.host_cell_size = host_cell_size;
         apply_keybindings(&mut self.app, &keybindings);
@@ -1362,6 +1371,7 @@ impl HeadlessServer {
             // Equal geometry does not mean this client received the captured frame.
             self.app.state.integration_views_displayed = None;
             self.app.state.integration_inspector.displayed = None;
+            self.app.state.machine_presentation.displayed = None;
             self.foreground_client_id = client_id;
         }
         changed
@@ -2309,6 +2319,7 @@ impl HeadlessServer {
                 writer,
                 render_encoding,
                 direct_attach_requested,
+                embedded_app,
             } => {
                 if self.handoff_in_progress {
                     if let Ok(message) =
@@ -2334,6 +2345,7 @@ impl HeadlessServer {
                     "client connected"
                 );
                 let last_activity = self.allocate_activity_stamp();
+                let keybindings = if embedded_app { None } else { keybindings };
                 self.clients.insert(
                     client_id,
                     ClientConnection::new_with_mode(
@@ -2352,6 +2364,9 @@ impl HeadlessServer {
                         Some(writer),
                     ),
                 );
+                if let Some(client) = self.clients.get_mut(&client_id) {
+                    client.embedded_app = embedded_app;
+                }
                 if !direct_attach_requested {
                     self.set_foreground_client_id(Some(client_id));
                 }
@@ -3146,8 +3161,27 @@ impl HeadlessServer {
         for (client_id, (cols, rows), cell_size, is_foreground, mode) in render_targets {
             let area = Rect::new(0, 0, cols, rows);
             let is_app_client = matches!(mode, ClientConnectionMode::App);
-            let presentation = (!is_foreground && is_app_client)
-                .then(|| self.app.state.save_sidebar_presentation());
+            let presentation = (!is_foreground && is_app_client).then(|| {
+                (
+                    self.app.state.save_sidebar_presentation(),
+                    app_keybindings(&self.app),
+                    self.app.state.config_diagnostic.clone(),
+                )
+            });
+            if is_app_client {
+                let client = &self.clients[&client_id];
+                let embedded_app = client.embedded_app;
+                let uses_local_keybindings = !embedded_app && client.keybindings.is_some();
+                let keybindings = client
+                    .keybindings
+                    .as_deref()
+                    .filter(|_| !embedded_app)
+                    .unwrap_or(&self.server_keybindings)
+                    .clone();
+                self.app.state.embedded_app = embedded_app;
+                apply_keybindings(&mut self.app, &keybindings);
+                self.sync_visible_server_config_diagnostic(uses_local_keybindings);
+            }
             let mut frame = match mode {
                 ClientConnectionMode::App => {
                     let render_started = crate::render_prof::timer();
@@ -3248,8 +3282,10 @@ impl HeadlessServer {
                 frame.graphics = next_graphics_cache.clear_bytes();
             }
 
-            if let Some(saved) = presentation {
+            if let Some((saved, keybindings, diagnostic)) = presentation {
                 self.app.state.restore_sidebar_presentation(saved);
+                apply_keybindings(&mut self.app, &keybindings);
+                self.app.state.config_diagnostic = diagnostic;
             }
 
             let Some(writer) = client.writer.as_ref().cloned() else {
@@ -3280,9 +3316,11 @@ impl HeadlessServer {
             let has_graphics = !frame.graphics.is_empty();
             if is_foreground
                 && is_app_client
-                && self.app.state.mode == app::Mode::IntegrationInspector
-                && self.app.state.integration_inspector.computed
-                    != self.app.state.integration_inspector.displayed
+                && ((self.app.state.mode == app::Mode::IntegrationInspector
+                    && self.app.state.integration_inspector.computed
+                        != self.app.state.integration_inspector.displayed)
+                    || self.app.state.machine_presentation.computed
+                        != self.app.state.machine_presentation.displayed)
             {
                 // Semantic identity can change without changing a single grid cell.
                 // Establish its fence only after a frame is successfully enqueued.
@@ -3291,10 +3329,12 @@ impl HeadlessServer {
             let prepare_started = crate::render_prof::timer();
             let Some(mut prepared) = client.render_state.prepare_frame(frame) else {
                 if is_foreground && is_app_client {
-                    // An identical grid is not a newly enqueued semantic inspector frame.
+                    // Identical pixels do not establish new inspector or machine hit semantics.
                     let displayed = self.app.state.integration_inspector.displayed.clone();
+                    let machines = self.app.state.machine_presentation.displayed.clone();
                     self.app.state.commit_integration_views_render();
                     self.app.state.integration_inspector.displayed = displayed;
+                    self.app.state.machine_presentation.displayed = machines;
                 }
                 client.clear_deferred_render();
                 crate::render_prof::event("full_render.skip_identical");
@@ -3974,8 +4014,15 @@ mod tests {
     use crate::app::AppState;
     use crate::protocol::CursorState;
 
+    #[path = "embedding.rs"]
+    mod embedding_tests;
+    #[cfg(unix)]
+    #[path = "empty_attachment.rs"]
+    mod empty_attachment_tests;
     #[path = "pane_graphics.rs"]
     mod pane_graphics_tests;
+    #[path = "runtime_control.rs"]
+    mod runtime_control_tests;
 
     fn test_headless_server() -> HeadlessServer {
         test_headless_server_with_event_hub(api::EventHub::default())
@@ -4889,6 +4936,7 @@ mod tests {
                 writer,
                 render_encoding: RenderEncoding::SemanticFrame,
                 direct_attach_requested: false,
+                embedded_app: false,
             }));
             (control_rx, render_rx)
         }
@@ -5527,6 +5575,7 @@ new_tab = "prefix+t"
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: Some(Box::new(local_keybindings)),
             direct_attach_requested: false,
+            embedded_app: false,
             writer: writer_a,
         }));
         assert_eq!(
@@ -5551,6 +5600,7 @@ new_tab = "prefix+t"
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            embedded_app: false,
             writer: writer_b,
         }));
         assert_eq!(
@@ -5591,6 +5641,7 @@ new_tab = "prefix+t"
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: Some(Box::new(local_keybindings)),
             direct_attach_requested: false,
+            embedded_app: false,
             writer: writer_a,
         }));
         assert_eq!(server.app.state.config_diagnostic, without_keybindings);
@@ -5604,6 +5655,7 @@ new_tab = "prefix+t"
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            embedded_app: false,
             writer: writer_b,
         }));
         assert_eq!(
@@ -5647,6 +5699,7 @@ next_tab = ""
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: Some(Box::new(local_keybindings)),
             direct_attach_requested: false,
+            embedded_app: false,
             writer,
         }));
         server.app.state.mode = crate::app::Mode::Settings;
@@ -5722,6 +5775,7 @@ next_tab = ""
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: Some(Box::new(local_config.live_keybinds().unwrap())),
             direct_attach_requested: false,
+            embedded_app: false,
             writer: writer_a,
         }));
         server.app.state.mode = crate::app::Mode::Settings;
@@ -5742,6 +5796,7 @@ next_tab = ""
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            embedded_app: false,
             writer: writer_b,
         }));
         assert_eq!(
@@ -5776,6 +5831,7 @@ next_tab = ""
             render_encoding: RenderEncoding::TerminalAnsi,
             keybindings: None,
             direct_attach_requested: true,
+            embedded_app: false,
             writer,
         }));
         assert!(server.clients.contains_key(&7));
@@ -5841,6 +5897,7 @@ next_tab = ""
             render_encoding: RenderEncoding::TerminalAnsi,
             keybindings: None,
             direct_attach_requested: true,
+            embedded_app: false,
             writer,
         }));
         control_rx
@@ -6143,6 +6200,7 @@ next_tab = ""
             render_encoding,
             keybindings: None,
             direct_attach_requested: false,
+            embedded_app: false,
             writer,
         }));
 
@@ -6177,6 +6235,7 @@ next_tab = ""
             render_encoding: RenderEncoding::TerminalAnsi,
             keybindings: None,
             direct_attach_requested: true,
+            embedded_app: false,
             writer,
         }));
 
@@ -6210,6 +6269,7 @@ next_tab = ""
             render_encoding: RenderEncoding::SemanticFrame,
             keybindings: None,
             direct_attach_requested: false,
+            embedded_app: false,
             writer,
         }));
         assert!(server.has_app_client());
@@ -6312,6 +6372,7 @@ next_tab = ""
                 render_encoding: RenderEncoding::TerminalAnsi,
                 keybindings: None,
                 direct_attach_requested: true,
+                embedded_app: false,
                 writer,
             }));
             assert!(
@@ -8024,6 +8085,7 @@ next_tab = ""
             render_encoding: RenderEncoding::TerminalAnsi,
             keybindings: None,
             direct_attach_requested: true,
+            embedded_app: false,
             writer,
         }));
         assert!(

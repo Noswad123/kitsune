@@ -18,6 +18,11 @@ mod ownership_tests;
 mod pane_graphics;
 mod panes;
 mod responses;
+mod runtime_control;
+#[cfg(test)]
+mod runtime_control_constructor_tests;
+#[cfg(test)]
+mod runtime_control_tests;
 mod session;
 mod tabs;
 mod terminal_navigation;
@@ -619,6 +624,10 @@ impl App {
                 );
             }
             Method::SessionSnapshot(_) => return self.handle_session_snapshot(request.id),
+            Method::RuntimeDescribe(_) => return self.handle_runtime_describe(request.id),
+            Method::RuntimeFocusWorkspace(params) => {
+                return self.handle_runtime_focus_workspace(request.id, params)
+            }
             Method::TerminalInspect(params) => {
                 return self.handle_terminal_inspect(request.id, params)
             }

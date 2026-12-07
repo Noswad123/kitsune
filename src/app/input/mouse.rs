@@ -523,7 +523,9 @@ impl AppState {
                         return None;
                     }
 
-                    let new_button = self.sidebar_new_button_rect();
+                    let new_button = self
+                        .displayed_machine_frame()
+                        .map_or(Rect::default(), |f| f.new_button);
                     let on_new_button = mouse.row >= new_button.y
                         && mouse.row < new_button.y + new_button.height
                         && mouse.column >= new_button.x
@@ -532,7 +534,8 @@ impl AppState {
                         return Some(MouseAction::NewWorkspace);
                     }
                     if !self
-                        .spaces_body()
+                        .displayed_machine_frame()
+                        .map_or(Rect::default(), |f| f.native)
                         .contains(ratatui::layout::Position::new(mouse.column, mouse.row))
                     {
                         return None;
@@ -554,32 +557,38 @@ impl AppState {
                         return None;
                     }
 
-                    let cards = if self.view.workspace_card_areas.is_empty() {
-                        crate::ui::compute_workspace_card_areas(self, self.view.sidebar_rect)
-                    } else {
-                        self.view.workspace_card_areas.clone()
-                    };
-                    if let Some(card) = cards.iter().find(|card| {
-                        mouse.row == card.rect.y
-                            && mouse.column == card.rect.x
-                            && mouse.column < card.rect.x + card.rect.width
-                    }) {
-                        if let Some((key, collapsed)) =
-                            crate::ui::workspace_parent_group_state(self, card.ws_idx)
-                        {
-                            if collapsed {
-                                self.collapsed_space_keys.remove(&key);
-                            } else {
-                                self.collapsed_space_keys.insert(key);
-                            }
-                            self.mark_session_dirty();
+                    let group = self.displayed_machine_frame().and_then(|frame| {
+                        let area = frame.geometry.rows.iter().find(|area| {
+                            mouse.row == area.rect.y
+                                && mouse.column == area.rect.x
+                                && area.rect.width > 0
+                        })?;
+                        let crate::ui::sidebar::machines::RowKind::Workspace {
+                            intent,
+                            summary,
+                            ..
+                        } = &area.row.kind
+                        else {
                             return None;
+                        };
+                        let (displayed_key, _) = summary.parent_group.as_ref()?;
+                        let idx = crate::ui::sidebar::machines::actionable_local(self, intent)?;
+                        crate::ui::workspace_parent_group_state(self, idx)
+                            .filter(|(key, _)| key == displayed_key)
+                    });
+                    if let Some((key, collapsed)) = group {
+                        if collapsed {
+                            self.collapsed_space_keys.remove(&key);
+                        } else {
+                            self.collapsed_space_keys.insert(key);
                         }
+                        self.mark_session_dirty();
+                        return None;
                     }
 
                     if let Some(idx) = self.workspace_at_row(mouse.row) {
                         self.workspace_press = Some(WorkspacePressState {
-                            ws_idx: idx,
+                            workspace_id: self.workspaces[idx].id.clone(),
                             start_col: mouse.column,
                             start_row: mouse.row,
                         });
@@ -670,27 +679,26 @@ impl AppState {
                     }
                 }
 
-                let source_ws_idx = match self.drag.as_ref().map(|drag| &drag.target) {
-                    Some(DragTarget::WorkspaceReorder { source_ws_idx, .. }) => {
-                        Some(*source_ws_idx)
-                    }
-                    _ => self.workspace_press.as_ref().map(|press| press.ws_idx),
-                };
-                let workspace_drop_index = source_ws_idx
-                    .and_then(|source| self.workspace_drop_index_at_row(mouse.row, source));
+                let source_ws_idx = self.workspace_press.as_ref().and_then(|press| {
+                    self.workspaces
+                        .iter()
+                        .position(|ws| ws.id == press.workspace_id)
+                });
+                let workspace_drop_index = source_ws_idx.and_then(|source| {
+                    self.workspace_drop_index_at(mouse.column, mouse.row, source)
+                });
                 let tab_drop_index = self.tab_drop_index_at(mouse.column, mouse.row);
                 if self.drag.is_none() {
                     if let Some(press) = &self.workspace_press {
                         let delta_col = mouse.column.abs_diff(press.start_col);
                         let delta_row = mouse.row.abs_diff(press.start_row);
-                        let can_reorder = self
-                            .workspaces
-                            .get(press.ws_idx)
+                        let can_reorder = source_ws_idx
+                            .and_then(|idx| self.workspaces.get(idx))
                             .is_some_and(|ws| ws.worktree_space().is_none());
                         if can_reorder && delta_col.max(delta_row) >= WORKSPACE_DRAG_THRESHOLD {
                             self.drag = Some(DragState {
                                 target: DragTarget::WorkspaceReorder {
-                                    source_ws_idx: press.ws_idx,
+                                    source_ws_idx: source_ws_idx?,
                                     insert_idx: workspace_drop_index,
                                 },
                             });
@@ -711,10 +719,17 @@ impl AppState {
                 }
 
                 if let Some(DragState {
-                    target: DragTarget::WorkspaceReorder { insert_idx, .. },
+                    target:
+                        DragTarget::WorkspaceReorder {
+                            source_ws_idx: source,
+                            insert_idx,
+                        },
                 }) = &mut self.drag
                 {
                     *insert_idx = workspace_drop_index;
+                    if let Some(idx) = source_ws_idx {
+                        *source = idx;
+                    }
                 } else if let Some(DragState {
                     target:
                         DragTarget::TabReorder {
@@ -837,12 +852,15 @@ impl AppState {
                 let tab_press = self.tab_press.take();
                 match self.drag.take() {
                     Some(DragState {
-                        target:
-                            DragTarget::WorkspaceReorder {
-                                source_ws_idx,
-                                insert_idx: Some(insert_idx),
-                            },
+                        target: DragTarget::WorkspaceReorder { .. },
                     }) => {
+                        let press = workspace_press?;
+                        let source_ws_idx = self
+                            .workspaces
+                            .iter()
+                            .position(|ws| ws.id == press.workspace_id)?;
+                        let insert_idx =
+                            self.workspace_drop_index_at(mouse.column, mouse.row, source_ws_idx)?;
                         return Some(MouseAction::MoveWorkspace {
                             source_ws_idx,
                             insert_idx,
@@ -868,10 +886,15 @@ impl AppState {
                     Some(_) => {}
                     None => {
                         if let Some(press) = workspace_press {
+                            let ws_idx = self
+                                .workspaces
+                                .iter()
+                                .position(|ws| ws.id == press.workspace_id)?;
+                            if self.workspace_at_row(mouse.row) != Some(ws_idx) {
+                                return None;
+                            }
                             self.mode = Mode::Terminal;
-                            return Some(MouseAction::FocusWorkspace {
-                                ws_idx: press.ws_idx,
-                            });
+                            return Some(MouseAction::FocusWorkspace { ws_idx });
                         }
                         if let Some(press) = tab_press {
                             if self.active == Some(press.ws_idx) {
@@ -940,11 +963,16 @@ impl AppState {
 
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                 if in_sidebar
-                    && (self.integration_section_at(mouse.column, mouse.row)
-                        || self.sidebar_sections.sections.iter().any(|s| {
-                            s.header
-                                .contains(ratatui::layout::Position::new(mouse.column, mouse.row))
-                        })) =>
+                    && self.displayed_machine_frame().is_some_and(|f| {
+                        let point = ratatui::layout::Position::new(mouse.column, mouse.row);
+                        !f.native.contains(point)
+                            && (f.sections.menu.contains(point)
+                                || f.sections.toggle.contains(point)
+                                || f.sections.sections.iter().any(|s| {
+                                    s.id != crate::ui::SectionId::Spaces
+                                        && (s.header.contains(point) || s.body.contains(point))
+                                }))
+                    }) =>
             {
                 self.scroll_integration_views_at(
                     mouse.column,
@@ -959,7 +987,8 @@ impl AppState {
             MouseEventKind::ScrollUp
                 if in_sidebar
                     && self
-                        .spaces_body()
+                        .displayed_machine_frame()
+                        .map_or(Rect::default(), |f| f.native)
                         .contains(ratatui::layout::Position::new(mouse.column, mouse.row)) =>
             {
                 if crate::ui::should_show_scrollbar(crate::ui::workspace_list_scroll_metrics(
@@ -974,7 +1003,8 @@ impl AppState {
             MouseEventKind::ScrollDown
                 if in_sidebar
                     && self
-                        .spaces_body()
+                        .displayed_machine_frame()
+                        .map_or(Rect::default(), |f| f.native)
                         .contains(ratatui::layout::Position::new(mouse.column, mouse.row)) =>
             {
                 if crate::ui::should_show_scrollbar(crate::ui::workspace_list_scroll_metrics(
@@ -1112,6 +1142,12 @@ impl AppState {
     }
 
     fn handle_mobile_mouse(&mut self, mouse: MouseEvent) -> MobileMouseResult {
+        if self.displayed_machine_frame().is_none()
+            && (self.mode == Mode::Navigate
+                || rect_contains(self.view.mobile_menu_hit_area, mouse.column, mouse.row))
+        {
+            return MobileMouseResult::Consumed;
+        }
         if self.mode == Mode::Navigate {
             match mouse.kind {
                 MouseEventKind::ScrollUp => {
@@ -1141,13 +1177,20 @@ impl AppState {
             return MobileMouseResult::Ignored;
         }
 
-        let areas = crate::ui::mobile_switcher_areas(self);
-        if rect_contains(areas.close, mouse.column, mouse.row) {
+        let close = self
+            .displayed_machine_frame()
+            .map_or(Rect::default(), |f| f.mobile_close);
+        if rect_contains(close, mouse.column, mouse.row) {
             self.mode = Mode::Terminal;
             return MobileMouseResult::Consumed;
         }
 
         match crate::ui::mobile_switcher_target_at(self, mouse.column, mouse.row) {
+            Some(crate::ui::MobileSwitcherTarget::MachineHeader(runtime)) => {
+                crate::ui::sidebar::machines::toggle(self, &runtime);
+            }
+            // KIT-0005 owns remote activation; never fall through to Local.
+            Some(crate::ui::MobileSwitcherTarget::RemoteWorkspace(_)) => {}
             Some(crate::ui::MobileSwitcherTarget::NewWorkspace) => {
                 return MobileMouseResult::Action(MouseAction::NewWorkspace);
             }
@@ -1860,7 +1903,8 @@ mod tests {
     use ratatui::layout::{Direction, Rect};
 
     use super::super::{
-        app_for_mouse_test, capture_snapshot, mouse, numbered_lines_bytes, root_layout_ratio,
+        app_for_mouse_test, capture_snapshot, display_mouse_test_view as display, mouse,
+        numbered_lines_bytes, root_layout_ratio,
     };
     use super::*;
     use crate::app::input::modal::handle_context_menu_key;
@@ -2081,7 +2125,7 @@ mod tests {
         app.state.workspaces = vec![ws];
         app.state.active = Some(0);
         app.state.selected = 0;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let info = app
             .state
             .pane_info_by_id(target)
@@ -2168,7 +2212,7 @@ mod tests {
         app.state.active = Some(0);
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let info = app.state.view.pane_infos[0].clone();
         assert!(info.inner_rect.x > 0, "sidebar offset should be present");
         assert!(info.inner_rect.y > 0, "tab bar offset should be present");
@@ -2208,7 +2252,7 @@ mod tests {
         app.state.active = Some(0);
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let info = app.state.view.pane_infos[0].clone();
         assert!(info.inner_rect.x > 0, "sidebar offset should be present");
         assert!(info.inner_rect.y > 0, "tab bar offset should be present");
@@ -2245,7 +2289,7 @@ mod tests {
         app.state.active = Some(0);
         app.state.selected = 0;
         app.state.mode = Mode::Navigate;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let info = app.state.view.pane_infos[0].clone();
 
         app.handle_mouse(mouse(
@@ -2307,7 +2351,7 @@ mod tests {
         app.state.active = Some(0);
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 100, 20));
+        display(&mut app, Rect::new(0, 0, 100, 20));
         let target_info = app
             .state
             .view
@@ -2354,7 +2398,7 @@ mod tests {
             &mut app.terminal_runtimes,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
         );
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 100, 20));
+        display(&mut app, Rect::new(0, 0, 100, 20));
 
         assert_eq!(app.state.mode, Mode::Terminal);
         assert_eq!(app.state.workspaces[0].focused_pane_id(), Some(source));
@@ -2390,7 +2434,7 @@ mod tests {
         app.state.workspaces = vec![ws];
         app.state.active = Some(0);
         app.state.selected = 0;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 100, 20));
+        display(&mut app, Rect::new(0, 0, 100, 20));
         let target_info = app
             .state
             .pane_info_by_id(target)
@@ -2475,7 +2519,7 @@ mod tests {
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
         app.state.right_click_passthrough_modifiers = Some(KeyModifiers::CONTROL);
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
 
         let info = app
             .state
@@ -2587,7 +2631,7 @@ mod tests {
             }),
         });
         app.state.mode = Mode::Settings;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
 
         let hit = app.state.view.toast_hit_area;
         app.handle_mouse(mouse(
@@ -2636,7 +2680,7 @@ mod tests {
         app.state.mode = Mode::RenameWorkspace;
         app.state.name_input = "new".into();
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 24));
+        display(&mut app, Rect::new(0, 0, 106, 24));
         let inner = app.state.rename_modal_inner().unwrap();
         let (save, _, _) = crate::ui::rename_button_rects(inner);
 
@@ -2908,7 +2952,7 @@ mod tests {
         app.state.active = Some(0);
         app.state.selected = 0;
         app.state.workspaces[0].test_split(Direction::Horizontal);
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let border = app.state.view.split_borders[0].clone();
         let before = capture_snapshot(&app.state);
         let drag_row = border.area.y.saturating_add(1);
@@ -2936,7 +2980,7 @@ mod tests {
         app.state.selected = 0;
         app.state.pane_gaps = false;
         app.state.workspaces[0].test_split(Direction::Horizontal);
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let border = app.state.view.split_borders[0].clone();
         let row = border.area.y.saturating_add(1);
 
@@ -2959,7 +3003,7 @@ mod tests {
         app.state.selected = 0;
         app.state.pane_gaps = false;
         app.state.workspaces[0].test_split(Direction::Vertical);
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let border = app.state.view.split_borders[0].clone();
         let col = border.area.x.saturating_add(1);
 
@@ -2982,7 +3026,7 @@ mod tests {
         app.state.selected = 0;
         app.state.pane_borders = false;
         app.state.workspaces[0].test_split(Direction::Horizontal);
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let border = app.state.view.split_borders[0].clone();
         let row = border.area.y.saturating_add(1);
 
@@ -2997,7 +3041,7 @@ mod tests {
         app.state.selected = 0;
         app.state.pane_gaps = true;
         app.state.workspaces[0].test_split(Direction::Horizontal);
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let border = app.state.view.split_borders[0].clone();
         let row = border.area.y.saturating_add(1);
 
@@ -3021,7 +3065,7 @@ mod tests {
         app.state.pane_borders = false;
         app.state.pane_gaps = true;
         app.state.workspaces[0].test_split(Direction::Horizontal);
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let border = app.state.view.split_borders[0].clone();
         let row = border.area.y.saturating_add(1);
         let gap_col = border.pos.saturating_sub(1);
@@ -3040,7 +3084,7 @@ mod tests {
         app.state.pane_borders = false;
         app.state.pane_gaps = true;
         app.state.workspaces[0].test_split(Direction::Horizontal);
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 2, 4));
+        display(&mut app, Rect::new(0, 0, 2, 4));
         let border = app.state.view.split_borders[0].clone();
         let row = border.area.y.saturating_add(1);
         let candidate_gap_col = border.pos.saturating_sub(1);
@@ -3061,7 +3105,7 @@ mod tests {
         app.state.workspaces[0].tabs[0]
             .layout
             .set_ratio_at(&[], 0.1);
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 1, 4));
+        display(&mut app, Rect::new(0, 0, 1, 4));
         let border = app.state.view.split_borders[0].clone();
         let row = border.area.y.saturating_add(1);
 
@@ -3077,7 +3121,7 @@ mod tests {
         app.state.workspaces = vec![ws];
         app.state.active = Some(0);
         app.state.selected = 0;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
 
         let second_info = app
             .state
@@ -3111,7 +3155,7 @@ mod tests {
         app.state.workspaces = vec![ws];
         app.state.active = Some(0);
         app.state.selected = 0;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
 
         let second_info = app
             .state
@@ -3148,7 +3192,7 @@ mod tests {
         app.state.active = Some(0);
         app.state.selected = 0;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
 
         let pane_infos = app.state.view.pane_infos.clone();
         let first_info = pane_infos
@@ -3179,7 +3223,7 @@ mod tests {
             ),
         );
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let border = app
             .state
             .view
@@ -3217,7 +3261,7 @@ mod tests {
         app.state.active = Some(0);
         app.state.selected = 0;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
 
         let pane_infos = app.state.view.pane_infos.clone();
         let first_info = pane_infos
@@ -3248,7 +3292,7 @@ mod tests {
             ),
         );
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let border = app
             .state
             .view
@@ -3302,7 +3346,7 @@ mod tests {
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let tab_bar = app.state.view.tab_bar_rect;
 
         app.handle_mouse(mouse(MouseEventKind::ScrollDown, tab_bar.x + 1, tab_bar.y));
@@ -3332,7 +3376,7 @@ mod tests {
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let second_tab = app.state.view.tab_hit_areas[1];
 
         app.handle_mouse(mouse(
@@ -3363,7 +3407,7 @@ mod tests {
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let second_tab = app.state.view.tab_hit_areas[1];
 
         app.handle_mouse(mouse(
@@ -3405,7 +3449,7 @@ mod tests {
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let first_info = app
             .state
             .view
@@ -3458,7 +3502,7 @@ mod tests {
         app.state.selected = 1;
         app.state.mode = Mode::Terminal;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let pane_info = app
             .state
             .view
@@ -3508,7 +3552,7 @@ mod tests {
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 65, 20));
+        display(&mut app, Rect::new(0, 0, 65, 20));
         assert!(app.state.view.tab_scroll_right_hit_area.width > 0);
         let tab_bar = app.state.view.tab_bar_rect;
 
@@ -3537,7 +3581,7 @@ mod tests {
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let terminal = app.state.view.terminal_area;
 
         app.handle_mouse(mouse(
@@ -3557,7 +3601,7 @@ mod tests {
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 44, 20));
+        display(&mut app, Rect::new(0, 0, 44, 20));
         assert_eq!(app.state.view.layout, ViewLayout::Mobile);
 
         let switch = app.state.view.mobile_menu_hit_area;
@@ -3568,6 +3612,7 @@ mod tests {
         ));
 
         assert_eq!(app.state.mode, Mode::Navigate);
+        display(&mut app, Rect::new(0, 0, 44, 20));
 
         let viewport = crate::ui::mobile_switcher_areas(&app.state).viewport;
         app.handle_mouse(mouse(
@@ -3590,7 +3635,7 @@ mod tests {
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 44, 20));
+        display(&mut app, Rect::new(0, 0, 44, 20));
         let switch = app.state.view.mobile_menu_hit_area;
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
@@ -3605,7 +3650,7 @@ mod tests {
             viewport.x + 2,
             viewport.y,
         ));
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 44, 20));
+        display(&mut app, Rect::new(0, 0, 44, 20));
         assert_eq!(app.state.mobile_switcher_scroll, 2);
 
         app.handle_mouse(mouse(
@@ -3630,7 +3675,7 @@ mod tests {
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 44, 12));
+        display(&mut app, Rect::new(0, 0, 44, 12));
         let switch = app.state.view.mobile_menu_hit_area;
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
@@ -3651,6 +3696,7 @@ mod tests {
             viewport.y,
         ));
         assert_eq!(app.state.mobile_switcher_scroll, 4);
+        display(&mut app, Rect::new(0, 0, 44, 12));
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             viewport.x + 2,
@@ -3668,18 +3714,19 @@ mod tests {
         app.state.mode = Mode::Terminal;
         app.state.prompt_new_workspace_name = true;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 44, 20));
+        display(&mut app, Rect::new(0, 0, 44, 20));
         let switch = app.state.view.mobile_menu_hit_area;
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             switch.x + 1,
             switch.y + 1,
         ));
+        display(&mut app, Rect::new(0, 0, 44, 20));
         let viewport = crate::ui::mobile_switcher_areas(&app.state).viewport;
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             viewport.x + 2,
-            viewport.y + 1,
+            viewport.y,
         ));
 
         assert_eq!(app.state.mode, Mode::RenameWorkspace);
@@ -3697,7 +3744,7 @@ mod tests {
         app.state.mode = Mode::Terminal;
         app.state.prompt_new_workspace_name = true;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 120, 40));
+        display(&mut app, Rect::new(0, 0, 120, 40));
         let new_workspace = app.state.sidebar_new_button_rect();
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
@@ -3720,7 +3767,7 @@ mod tests {
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 120, 40));
+        display(&mut app, Rect::new(0, 0, 120, 40));
         let new_workspace = app.state.sidebar_new_button_rect();
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
@@ -3744,13 +3791,14 @@ mod tests {
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 44, 20));
+        display(&mut app, Rect::new(0, 0, 44, 20));
         let switch = app.state.view.mobile_menu_hit_area;
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             switch.x + 1,
             switch.y + 1,
         ));
+        display(&mut app, Rect::new(0, 0, 44, 20));
         let viewport = crate::ui::mobile_switcher_areas(&app.state).viewport;
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
@@ -3773,13 +3821,14 @@ mod tests {
         app.state.mode = Mode::Terminal;
         app.state.prompt_new_tab_name = false;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 44, 20));
+        display(&mut app, Rect::new(0, 0, 44, 20));
         let switch = app.state.view.mobile_menu_hit_area;
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             switch.x + 1,
             switch.y + 1,
         ));
+        display(&mut app, Rect::new(0, 0, 44, 20));
         let viewport = crate::ui::mobile_switcher_areas(&app.state).viewport;
 
         app.handle_mouse(mouse(
@@ -3802,7 +3851,7 @@ mod tests {
         app.state.mode = Mode::Terminal;
         app.state.prompt_new_tab_name = false;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 120, 40));
+        display(&mut app, Rect::new(0, 0, 120, 40));
         let new_tab_area = app.state.view.new_tab_hit_area;
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
@@ -3824,7 +3873,7 @@ mod tests {
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 44, 20));
+        display(&mut app, Rect::new(0, 0, 44, 20));
         let switch = app.state.view.mobile_menu_hit_area;
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
@@ -3854,7 +3903,7 @@ mod tests {
         app.state.creating_new_tab = true;
         app.state.name_input = "new tab".into();
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 44, 20));
+        display(&mut app, Rect::new(0, 0, 44, 20));
         let switch = app.state.view.mobile_menu_hit_area;
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
@@ -3875,7 +3924,7 @@ mod tests {
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
 
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 44, 20));
+        display(&mut app, Rect::new(0, 0, 44, 20));
         let switch = app.state.view.mobile_menu_hit_area;
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
@@ -3883,6 +3932,7 @@ mod tests {
             switch.y + 1,
         ));
         assert_eq!(app.state.mode, Mode::Navigate);
+        display(&mut app, Rect::new(0, 0, 44, 20));
 
         let close = crate::ui::mobile_switcher_areas(&app.state).close;
         app.handle_mouse(mouse(

@@ -48,6 +48,7 @@ struct Row {
 /// A background render may compute a smaller/mobile view, but must not adopt
 /// any of its clamps or replace the foreground client's successful-frame fence.
 pub(crate) struct SidebarPresentation {
+    embedded_app: bool,
     view: crate::app::state::ViewState,
     layout: SectionLayout,
     collapsed: std::collections::HashSet<SectionId>,
@@ -55,6 +56,7 @@ pub(crate) struct SidebarPresentation {
     offset: usize,
     scrolls: std::collections::HashMap<String, usize>,
     workspace_scroll: usize,
+    machines: super::machines::MachinePresentation,
     tab_scroll: usize,
     mobile_scroll: usize,
     computed: Option<IntegrationViewsSnapshot>,
@@ -65,6 +67,7 @@ pub(crate) struct SidebarPresentation {
 impl AppState {
     pub(crate) fn save_sidebar_presentation(&self) -> SidebarPresentation {
         SidebarPresentation {
+            embedded_app: self.embedded_app,
             view: self.view.clone(),
             layout: self.sidebar_sections.clone(),
             collapsed: self.collapsed_sidebar_sections.clone(),
@@ -72,6 +75,7 @@ impl AppState {
             offset: self.sidebar_section_offset,
             scrolls: self.integration_view_scrolls.clone(),
             workspace_scroll: self.workspace_scroll,
+            machines: self.machine_presentation.clone(),
             tab_scroll: self.tab_scroll,
             mobile_scroll: self.mobile_switcher_scroll,
             computed: self.integration_views_computed.clone(),
@@ -81,6 +85,7 @@ impl AppState {
     }
 
     pub(crate) fn restore_sidebar_presentation(&mut self, saved: SidebarPresentation) {
+        self.embedded_app = saved.embedded_app;
         self.view = saved.view;
         self.sidebar_sections = saved.layout;
         self.collapsed_sidebar_sections = saved.collapsed;
@@ -88,6 +93,7 @@ impl AppState {
         self.sidebar_section_offset = saved.offset;
         self.integration_view_scrolls = saved.scrolls;
         self.workspace_scroll = saved.workspace_scroll;
+        self.machine_presentation = saved.machines;
         self.tab_scroll = saved.tab_scroll;
         self.mobile_switcher_scroll = saved.mobile_scroll;
         self.integration_views_computed = saved.computed;
@@ -106,10 +112,11 @@ impl AppState {
     }
 
     pub(crate) fn spaces_body(&self) -> Rect {
-        if self.collapsed_sidebar_sections.contains(&SectionId::Spaces) {
-            return Rect::default();
-        }
-        self.sidebar_sections.body(&SectionId::Spaces)
+        self.sidebar_sections
+            .sections
+            .iter()
+            .find(|s| s.id == SectionId::Spaces)
+            .map_or(Rect::default(), |s| s.header.union(s.body))
     }
 
     // A convenience surface for tests; input routes by typed section rectangles.
@@ -128,25 +135,39 @@ impl AppState {
     }
 
     pub(crate) fn integration_section_at(&self, col: u16, row: u16) -> bool {
-        self.sidebar_sections.sections.iter().any(|s| {
-            matches!(s.id, SectionId::Integration(_))
-                && (s.header.contains(Position::new(col, row))
-                    || s.body.contains(Position::new(col, row)))
+        self.displayed_machine_frame().is_some_and(|frame| {
+            frame.sections.sections.iter().any(|s| {
+                matches!(s.id, SectionId::Integration(_))
+                    && (s.header.contains(Position::new(col, row))
+                        || s.body.contains(Position::new(col, row)))
+            })
         })
     }
 
     pub(crate) fn toggle_sidebar_section_at(&mut self, col: u16, row: u16) -> bool {
-        if self
-            .sidebar_new_button_rect()
-            .contains(Position::new(col, row))
-        {
+        let Some(frame) = self.displayed_machine_frame() else {
+            return false;
+        };
+        if frame.new_button.contains(Position::new(col, row)) {
             return false;
         }
-        let Some(section) = self
-            .sidebar_sections
+        if let Some(super::machines::RowKind::Header {
+            runtime,
+            generation,
+            ..
+        }) = frame.geometry.hit(col, row).cloned()
+        {
+            if !super::machines::valid_header(self, &runtime, generation) {
+                return true;
+            }
+            super::machines::toggle(self, &runtime);
+            return true;
+        }
+        let Some(section) = frame
+            .sections
             .sections
             .iter()
-            .find(|s| s.header.contains(Position::new(col, row)))
+            .find(|s| s.id != SectionId::Spaces && s.header.contains(Position::new(col, row)))
         else {
             return false;
         };
@@ -161,6 +182,7 @@ impl AppState {
     }
 
     pub(crate) fn compute_integration_views_snapshot(&mut self, now: Instant) {
+        self.compute_machine_frame();
         let configured = self.integration_views.configured_sources().to_vec();
         let descriptor = self.integration_views.descriptor(now);
         let mut peers = Vec::new();
@@ -266,6 +288,7 @@ impl AppState {
     }
 
     pub(crate) fn commit_integration_views_render(&mut self) {
+        self.machine_presentation.displayed = self.machine_presentation.computed.clone();
         self.integration_views_displayed = self.integration_views_computed.clone();
         self.integration_inspector.displayed = self.integration_inspector.computed.clone();
     }
@@ -316,14 +339,31 @@ impl AppState {
 
     pub(crate) fn scroll_integration_views_at(&mut self, col: u16, row: u16, delta: i16) {
         let point = Position::new(col, row);
-        if let Some(section) = self
-            .sidebar_sections
+        let Some(frame) = self.displayed_machine_frame() else {
+            return;
+        };
+        if frame.native.contains(point) {
+            return;
+        }
+        if let Some(section) = frame
+            .sections
             .sections
             .iter()
             .find(|s| s.header.contains(point))
         {
             let ids = sections::identities(self.integration_views.configured_sources());
             let current = ids.iter().position(|id| id == &section.id).unwrap_or(0);
+            let next = current
+                .saturating_add_signed(delta as isize)
+                .min(ids.len().saturating_sub(1));
+            self.sidebar_section_focus = ids[next].clone();
+            self.sidebar_section_offset = next;
+        } else if frame.sections.menu.contains(point) || frame.sections.toggle.contains(point) {
+            let ids = sections::identities(self.integration_views.configured_sources());
+            let current = ids
+                .iter()
+                .position(|id| id == &self.sidebar_section_focus)
+                .unwrap_or(0);
             let next = current
                 .saturating_add_signed(delta as isize)
                 .min(ids.len().saturating_sub(1));
@@ -414,6 +454,46 @@ mod integration_views_sidebar {
     };
     use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
     use std::time::Duration;
+
+    #[test]
+    fn background_embedded_projection_restores_normal_preferences_and_activation_fence() {
+        let now = Instant::now();
+        let mut state = state(&["coven"]);
+        let owner = open(&mut state, "coven", now);
+        replace(&mut state, &owner, 1, 128, now);
+        state.integration_view_scrolls.insert("coven".into(), 12);
+        crate::ui::compute_view(&mut state, Rect::new(0, 0, 116, 30));
+        state.commit_integration_views_render();
+        let old_hit = hit(&state, "coven");
+        let displayed = state.integration_views_displayed.clone();
+        let computed = state.integration_views_computed.clone();
+        let sections = state.sidebar_sections.clone();
+        let scrolls = state.integration_view_scrolls.clone();
+        let sidebar_width = state.sidebar_width;
+        let collapsed = state.sidebar_collapsed;
+        for size in [(116, 30), (44, 6), (1, 1)] {
+            let saved = state.save_sidebar_presentation();
+            state.embedded_app = true;
+            crate::ui::compute_view(&mut state, Rect::new(0, 0, size.0, size.1));
+            state.commit_integration_views_render();
+            assert!(!state.activate_integration_view_at(old_hit.x, old_hit.y, now));
+            assert!(state
+                .integration_views_computed
+                .as_ref()
+                .unwrap()
+                .peers
+                .is_empty());
+            state.restore_sidebar_presentation(saved);
+            assert!(!state.embedded_app);
+            assert_eq!(state.integration_views_displayed, displayed);
+            assert_eq!(state.integration_views_computed, computed);
+            assert_eq!(state.sidebar_sections, sections);
+            assert_eq!(state.integration_view_scrolls, scrolls);
+            assert_eq!(state.sidebar_width, sidebar_width);
+            assert_eq!(state.sidebar_collapsed, collapsed);
+            assert!(state.activate_integration_view_at(old_hit.x, old_hit.y, now));
+        }
+    }
 
     #[test]
     fn empty_captions_render_only_icon_and_name_and_duplicate_names_activate_by_id() {
@@ -625,8 +705,8 @@ mod integration_views_sidebar {
             state.view.sidebar_rect,
             state.workspace_scroll,
         );
-        state.view.workspace_card_areas =
-            super::super::compute_workspace_card_areas(state, state.view.sidebar_rect);
+        state.view.machine_geometry = super::super::machines::geometry(state);
+        state.view.workspace_card_areas = state.view.machine_geometry.local_cards(state);
         state.compute_integration_views_snapshot(now);
     }
 
@@ -669,6 +749,7 @@ mod integration_views_sidebar {
         crate::ui::compute_view(&mut state, Rect::new(0, 0, 106, 30));
         assert_eq!(state.view.sidebar_rect.width, 4);
         let buffer = render_buffer(&state);
+        state.commit_integration_views_render();
         let headers = state
             .sidebar_sections
             .sections
@@ -679,7 +760,7 @@ mod integration_views_sidebar {
                     .collect::<String>()
             })
             .collect::<Vec<_>>();
-        assert_eq!(headers, ["▾Sp", "▾Co", "▾bu"]);
+        assert_eq!(headers, ["▾Lo", "▾Co", "▾bu"]);
         let rendered = text(&buffer);
         for old in [
             "Integrations",
@@ -736,6 +817,7 @@ mod integration_views_sidebar {
                 for step in 0..9 {
                     compute(&mut state, now, width, usable_height + 2);
                     let buffer = render_buffer(&state);
+                    state.commit_integration_views_render();
                     for section in &state.sidebar_sections.sections {
                         let label = (section.header.x..section.header.right())
                             .map(|x| buffer[(x, section.header.y)].symbol())
@@ -745,7 +827,14 @@ mod integration_views_sidebar {
                             "{label:?}"
                         );
                         let index = ids.iter().position(|id| id == &section.id).unwrap();
-                        let expected = if width == 2 {
+                        let expected = if section.id == SectionId::Spaces {
+                            match width {
+                                2 => "L",
+                                3 => "▾L",
+                                _ => "▾Lo",
+                            }
+                            .to_owned()
+                        } else if width == 2 {
                             tokens[index].clone()
                         } else {
                             format!("▾{}", tokens[index])
@@ -756,8 +845,8 @@ mod integration_views_sidebar {
                         }
                     }
                     if step < 8 {
-                        let header = state.sidebar_sections.sections[0].header;
-                        state.scroll_integration_views_at(header.x, header.y, 1);
+                        let menu = state.sidebar_sections.menu;
+                        state.scroll_integration_views_at(menu.x, menu.y, 1);
                     }
                 }
                 assert_eq!(seen.len(), 9);
@@ -797,7 +886,7 @@ mod integration_views_sidebar {
         let buffer = draw(&mut state, now, 32);
         let text = text(&buffer);
         for label in [
-            "Spaces",
+            "Local",
             "Coven",
             "build",
             "native-workspace",
@@ -825,7 +914,7 @@ mod integration_views_sidebar {
         assert!(heights.iter().max().unwrap() - heights.iter().min().unwrap() <= 1);
         assert_eq!(
             state.view.workspace_card_areas[0].rect.y,
-            state.spaces_body().y
+            state.spaces_body().y + 1
         );
         let before = state.integration_views_computed.clone();
         let mut terminal = Terminal::new(TestBackend::new(116, 32)).unwrap();

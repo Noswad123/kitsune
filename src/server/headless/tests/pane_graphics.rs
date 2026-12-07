@@ -245,6 +245,31 @@ async fn retained_update_falls_back_for_mixed_app_geometry() {
     );
 }
 
+#[tokio::test]
+async fn retained_update_falls_back_for_mixed_profiles_at_equal_size() {
+    let (mut server, client_rx, _pane_id) = retained_test_server(b"aaaa");
+    let _ = enable_graphics_and_render(&mut server, &client_rx);
+    let (writer, _control, _render) = test_client_writer();
+    let mut embedded = ClientConnection::new(
+        server.clients[&1].terminal_size,
+        server.clients[&1].cell_size,
+        Default::default(),
+        None,
+        2,
+        RenderEncoding::SemanticFrame,
+        Some(writer),
+    );
+    embedded.embedded_app = true;
+    server.clients.insert(2, embedded);
+    for foreground in [1, 2] {
+        server.promote_client_to_foreground(foreground);
+        assert_eq!(
+            server.render_retained_graphics_update_and_stream(),
+            RetainedGraphicsOutcome::Fallback
+        );
+    }
+}
+
 #[test]
 fn stream_set_has_graphics_only_render_impact() {
     let mut server = test_headless_server();

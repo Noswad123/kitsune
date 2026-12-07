@@ -697,18 +697,31 @@ fn handshake_read_timeout() -> Duration {
     LOCAL_HANDSHAKE_READ_TIMEOUT
 }
 
-fn requested_keybindings() -> ClientKeybindings {
-    match std::env::var(crate::remote::REMOTE_KEYBINDINGS_ENV_VAR)
-        .ok()
-        .as_deref()
-    {
-        Some("local") => crate::config::Config::load()
-            .config
-            .local_keybindings_profile_toml()
-            .map(|keys_toml| ClientKeybindings::Local { keys_toml })
-            .unwrap_or(ClientKeybindings::Server),
-        _ => ClientKeybindings::Server,
+fn keybindings_for_launch_mode(
+    mode: ClientLaunchMode,
+    requested: impl FnOnce() -> ClientKeybindings,
+) -> ClientKeybindings {
+    if mode == ClientLaunchMode::EmbeddedApp {
+        ClientKeybindings::Server
+    } else {
+        requested()
     }
+}
+
+fn requested_keybindings(mode: ClientLaunchMode) -> ClientKeybindings {
+    keybindings_for_launch_mode(mode, || {
+        match std::env::var(crate::remote::REMOTE_KEYBINDINGS_ENV_VAR)
+            .ok()
+            .as_deref()
+        {
+            Some("local") => crate::config::Config::load()
+                .config
+                .local_keybindings_profile_toml()
+                .map(|keys_toml| ClientKeybindings::Local { keys_toml })
+                .unwrap_or(ClientKeybindings::Server),
+            _ => ClientKeybindings::Server,
+        }
+    })
 }
 
 #[cfg(windows)]
@@ -749,7 +762,7 @@ fn do_handshake(
     cell_width_px: u32,
     cell_height_px: u32,
     requested_encoding: RenderEncoding,
-    direct_attach_requested: bool,
+    launch_mode: ClientLaunchMode,
 ) -> Result<RenderEncoding, ClientError> {
     stream
         .set_nonblocking(false)
@@ -763,12 +776,8 @@ fn do_handshake(
         cell_width_px,
         cell_height_px,
         requested_encoding,
-        keybindings: requested_keybindings(),
-        launch_mode: if direct_attach_requested {
-            ClientLaunchMode::TerminalAttach
-        } else {
-            ClientLaunchMode::App
-        },
+        keybindings: requested_keybindings(launch_mode),
+        launch_mode,
     };
     protocol::write_message(stream, &hello)
         .map_err(|e| ClientError::ConnectionFailed(io::Error::other(e.to_string())))?;
@@ -833,10 +842,34 @@ enum ClientLoopEvent {
 pub fn run_client() -> io::Result<()> {
     run_client_with_mode(
         requested_render_encoding(),
+        ClientLaunchMode::App,
         None,
         None,
         "connecting to server",
     )
+}
+
+/// Attach to an existing runtime without sidebar chrome or a local keymap.
+/// This never starts, upgrades, or replaces the server.
+pub fn run_embedded_client() -> io::Result<()> {
+    run_client_with_mode(
+        requested_render_encoding(),
+        ClientLaunchMode::EmbeddedApp,
+        None,
+        None,
+        "embedding existing session",
+    )
+}
+
+pub(crate) fn parse_launch_mode(args: &[String]) -> io::Result<ClientLaunchMode> {
+    match args {
+        [] => Ok(ClientLaunchMode::App),
+        [arg] if arg == "--embedded" => Ok(ClientLaunchMode::EmbeddedApp),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: kitsune client [--embedded] (optionally with --session <name>)",
+        )),
+    }
 }
 
 /// Runs a direct terminal attach client.
@@ -844,6 +877,7 @@ pub fn run_client() -> io::Result<()> {
 pub fn run_terminal_attach(terminal_id: String, takeover: bool) -> io::Result<()> {
     run_client_with_mode(
         RenderEncoding::TerminalAnsi,
+        ClientLaunchMode::TerminalAttach,
         Some((terminal_id, takeover)),
         Some(AttachEscapeState::default()),
         "attaching to terminal",
@@ -942,7 +976,7 @@ fn connect_terminal_session_stream(
         0,
         0,
         RenderEncoding::TerminalAnsi,
-        true,
+        ClientLaunchMode::TerminalAttach,
     ) {
         Ok(RenderEncoding::TerminalAnsi) => {}
         Ok(encoding) => {
@@ -1119,6 +1153,7 @@ fn terminal_control_command_from_json(raw: &str) -> Result<ClientMessage, String
 
 fn run_client_with_mode(
     requested_encoding: RenderEncoding,
+    launch_mode: ClientLaunchMode,
     attach_request: Option<(String, bool)>,
     attach_escape: Option<AttachEscapeState>,
     log_message: &'static str,
@@ -1131,7 +1166,7 @@ fn run_client_with_mode(
     let mouse_scroll_lines = loaded_config.config.ui.mouse_scroll_lines();
     let redraw_on_focus_gained = loaded_config.config.ui.redraw_on_focus_gained;
     let host_cursor = loaded_config.config.ui.host_cursor;
-    let direct_attach_requested = attach_request.is_some();
+    let direct_attach_requested = launch_mode == ClientLaunchMode::TerminalAttach;
     #[cfg(unix)]
     let remote_image_paste_key = client_remote_image_paste_key(&loaded_config.config);
     let kitty_graphics_enabled = attachment_allows_kitty_graphics(direct_attach_requested);
@@ -1173,7 +1208,7 @@ fn run_client_with_mode(
         cell_width_px,
         cell_height_px,
         requested_encoding,
-        direct_attach_requested,
+        launch_mode,
     ) {
         Ok(encoding) => encoding,
         Err(err) => {
@@ -2173,6 +2208,54 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::sync::{Mutex, OnceLock};
+
+    #[test]
+    fn embedded_launch_uses_server_bindings_without_loading_local_profile() {
+        assert_eq!(
+            keybindings_for_launch_mode(ClientLaunchMode::EmbeddedApp, || {
+                panic!("embedded attachments must not load an inherited local profile")
+            }),
+            ClientKeybindings::Server
+        );
+        let _guard = env_lock().lock().unwrap();
+        let _env = EnvVarGuard::set(crate::remote::REMOTE_KEYBINDINGS_ENV_VAR, "local");
+        assert_eq!(
+            requested_keybindings(ClientLaunchMode::EmbeddedApp),
+            ClientKeybindings::Server
+        );
+    }
+
+    #[test]
+    fn normal_launch_retains_requested_keybindings() {
+        let local = ClientKeybindings::Local {
+            keys_toml: "[keys]\nprefix = 'ctrl+a'".into(),
+        };
+        assert_eq!(
+            keybindings_for_launch_mode(ClientLaunchMode::App, || local.clone()),
+            local
+        );
+    }
+
+    #[test]
+    fn embedded_launch_arguments_are_explicit_and_reject_unknown_combinations() {
+        assert_eq!(parse_launch_mode(&[]).unwrap(), ClientLaunchMode::App);
+        assert_eq!(
+            parse_launch_mode(&["--embedded".into()]).unwrap(),
+            ClientLaunchMode::EmbeddedApp
+        );
+        for args in [
+            vec!["--unknown".into()],
+            vec!["--embedded".into(), "--embedded".into()],
+            vec!["--embedded".into(), "--no-session".into()],
+            vec!["--embedded=true".into()],
+            vec!["--".into(), "--embedded".into()],
+        ] {
+            assert_eq!(
+                parse_launch_mode(&args).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
 
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();

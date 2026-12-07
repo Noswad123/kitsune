@@ -1,0 +1,273 @@
+use crate::api::schema::{Method, Request, RuntimeFocusWorkspaceParams};
+use crate::app::test_support::{app_from_state, legacy_control_snapshot};
+use crate::app::{App, AppState};
+use serde_json::{json, Value};
+
+fn call(app: &mut App, method: Method) -> Value {
+    serde_json::from_str(&app.handle_api_request(Request {
+        id: "runtime-control".into(),
+        method,
+    }))
+    .unwrap()
+}
+
+fn describe(app: &mut App) -> Value {
+    call(app, Method::RuntimeDescribe(Default::default()))["result"]["runtime"].clone()
+}
+
+fn focus(app: &mut App, incarnation: &str, workspace_id: &str) -> Value {
+    call(
+        app,
+        Method::RuntimeFocusWorkspace(RuntimeFocusWorkspaceParams {
+            expected_incarnation: incarnation.into(),
+            workspace_id: workspace_id.into(),
+        }),
+    )
+}
+
+fn inventory_state() -> AppState {
+    let mut state = AppState::test_with_adversarial_identity_state();
+    state
+        .workspaces
+        .push(crate::workspace::Workspace::test_new("other"));
+    state.ensure_test_terminals();
+    for ws in &mut state.workspaces {
+        for tab in &mut ws.tabs {
+            for pane in tab.panes.values_mut() {
+                pane.seen = false;
+            }
+        }
+    }
+    state.session_dirty = false;
+    state.assert_invariants_for_test();
+    state
+}
+
+#[tokio::test]
+async fn runtime_describe_is_stable_atomic_neutral_and_uses_captured_session() {
+    let mut state = inventory_state();
+    state.runtime_session = "captured-session".into();
+    let mut app = app_from_state(state);
+    let before = legacy_control_snapshot(&app);
+    let runtime = describe(&mut app);
+    assert_eq!(runtime, describe(&mut app));
+    assert_eq!(legacy_control_snapshot(&app), before);
+    assert_eq!(runtime["session"], "captured-session");
+    assert_eq!(runtime["runtime_control"], json!({"version":1}));
+    assert_eq!(runtime["version"], crate::build_info::version());
+    assert_eq!(runtime["protocol"], crate::protocol::PROTOCOL_VERSION);
+    uuid::Uuid::parse_str(runtime["incarnation"].as_str().unwrap()).unwrap();
+    assert_eq!(runtime["workspaces"].as_array().unwrap().len(), 2);
+    assert_eq!(runtime["focused_workspace_id"], app.state.workspaces[0].id);
+    for (entry, ws) in runtime["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(&app.state.workspaces)
+    {
+        assert_eq!(entry["workspace_id"], ws.id);
+        assert_eq!(entry["label"], ws.custom_name.as_deref().unwrap());
+        for forbidden in [
+            "agent_status",
+            "panes",
+            "tabs",
+            "terminal_contents",
+            "number",
+        ] {
+            assert!(entry.get(forbidden).is_none(), "{forbidden}");
+        }
+    }
+    assert_eq!(app.terminal_runtimes.len(), 0);
+    assert!(app.event_hub.events_after(0).is_empty());
+    assert!(app.event_rx.try_recv().is_err());
+    assert!(app.session_save_deadline.is_none());
+    app.state.assert_invariants_for_test();
+}
+
+#[tokio::test]
+async fn runtime_fresh_owner_with_reused_workspace_ids_rejects_old_incarnation() {
+    let mut old = app_from_state(inventory_state());
+    let runtime = describe(&mut old);
+    let old_incarnation = runtime["incarnation"].as_str().unwrap();
+    let workspace_id = runtime["workspaces"][0]["workspace_id"].as_str().unwrap();
+    let mut replacement_state = inventory_state();
+    replacement_state.workspaces[0].id = workspace_id.into();
+    replacement_state.assert_invariants_for_test();
+    let mut replacement = app_from_state(replacement_state);
+    assert_ne!(describe(&mut replacement)["incarnation"], old_incarnation);
+    let before = legacy_control_snapshot(&replacement);
+    assert_eq!(
+        focus(&mut replacement, old_incarnation, workspace_id)["error"]["code"],
+        "runtime_incarnation_mismatch"
+    );
+    // Identity rejection takes precedence even over a nonexistent target.
+    assert_eq!(
+        focus(&mut replacement, old_incarnation, "absent")["error"]["code"],
+        "runtime_incarnation_mismatch"
+    );
+    assert_eq!(legacy_control_snapshot(&replacement), before);
+    replacement.state.assert_invariants_for_test();
+}
+
+#[tokio::test]
+async fn runtime_focus_exact_id_after_reorder_uses_shared_focus_and_seen_semantics() {
+    let mut app = app_from_state(inventory_state());
+    let runtime = describe(&mut app);
+    let incarnation = runtime["incarnation"].as_str().unwrap();
+    let workspace_id = runtime["workspaces"][0]["workspace_id"].as_str().unwrap();
+    app.state.workspaces.swap(0, 1);
+    app.state.active = Some(0);
+    app.state.selected = 0;
+    app.state.assert_invariants_for_test();
+    let response = focus(&mut app, incarnation, workspace_id);
+    assert_eq!(
+        response["result"],
+        json!({"type":"runtime_workspace_focused", "incarnation":incarnation,
+            "workspace_id":workspace_id})
+    );
+    assert_eq!(app.state.active, Some(1));
+    assert_eq!(app.state.selected, 1);
+    assert!(app.state.session_dirty);
+    let ws = &app.state.workspaces[1];
+    assert!(ws.tabs[ws.active_tab].panes.values().all(|p| p.seen));
+    assert!(app.state.workspaces[0].tabs[0]
+        .panes
+        .values()
+        .all(|p| !p.seen));
+    assert_eq!(describe(&mut app)["focused_workspace_id"], workspace_id);
+    assert_eq!(app.terminal_runtimes.len(), 0);
+    app.state.assert_invariants_for_test();
+}
+
+#[tokio::test]
+async fn runtime_focus_removed_alias_and_ambiguous_ids_have_no_effects() {
+    let mut app = app_from_state(inventory_state());
+    let incarnation = app.state.runtime_incarnation.clone();
+    let removed_id = app.state.workspaces.pop().unwrap().id;
+    app.state.assert_invariants_for_test();
+    let label = app.state.workspaces[0].custom_name.clone().unwrap();
+    let exact = app.state.workspaces[0].id.clone();
+    for target in [
+        removed_id,
+        label,
+        "1".into(),
+        "0".into(),
+        format!(" {exact} "),
+        exact.to_uppercase(),
+        "".into(),
+    ] {
+        let before = legacy_control_snapshot(&app);
+        assert_eq!(
+            focus(&mut app, &incarnation, &target)["error"]["code"],
+            "workspace_not_found"
+        );
+        assert_eq!(legacy_control_snapshot(&app), before);
+        assert!(app.session_save_deadline.is_none());
+        app.state.assert_invariants_for_test();
+    }
+    let mut duplicate = crate::workspace::Workspace::test_new("duplicate");
+    duplicate.id = exact.clone();
+    app.state.workspaces.push(duplicate);
+    app.state.ensure_test_terminals();
+    let before = legacy_control_snapshot(&app);
+    assert_eq!(
+        focus(&mut app, &incarnation, &exact)["error"]["code"],
+        "workspace_id_ambiguous"
+    );
+    assert_eq!(legacy_control_snapshot(&app), before);
+    // The duplicate is deliberately invalid input state; restore uniqueness before invariants.
+    app.state.workspaces.pop();
+    app.state.assert_invariants_for_test();
+    assert_eq!(app.terminal_runtimes.len(), 0);
+    assert!(app.event_hub.events_after(0).is_empty());
+    assert!(app.event_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn runtime_outer_dispatch_keeps_empty_resources_and_classifies_refresh() {
+    let mut app = app_from_state(AppState::test_new());
+    let incarnation = app.state.runtime_incarnation.clone();
+    for (method, refresh, error) in [
+        (Method::RuntimeDescribe(Default::default()), false, None),
+        (
+            Method::RuntimeFocusWorkspace(RuntimeFocusWorkspaceParams {
+                expected_incarnation: incarnation,
+                workspace_id: "missing".into(),
+            }),
+            true,
+            Some("workspace_not_found"),
+        ),
+        (
+            Method::RuntimeFocusWorkspace(RuntimeFocusWorkspaceParams {
+                expected_incarnation: "stale".into(),
+                workspace_id: "missing".into(),
+            }),
+            true,
+            Some("runtime_incarnation_mismatch"),
+        ),
+    ] {
+        let request = Request {
+            id: "outer".into(),
+            method,
+        };
+        assert!(crate::api::request_skips_default_workspace(&request));
+        assert_eq!(crate::api::request_changes_ui(&request), refresh);
+        let before = legacy_control_snapshot(&app);
+        let (respond_to, response) = std::sync::mpsc::channel();
+        assert_eq!(
+            app.handle_api_request_message(crate::api::ApiRequestMessage {
+                request,
+                respond_to,
+                response_write_complete: None,
+            }),
+            refresh
+        );
+        let response: Value = serde_json::from_str(&response.try_recv().unwrap()).unwrap();
+        if let Some(error) = error {
+            assert_eq!(response["error"]["code"], error);
+        } else {
+            assert_eq!(response["result"]["runtime"]["workspaces"], json!([]));
+            assert!(response["result"]["runtime"]["focused_workspace_id"].is_null());
+        }
+        assert_eq!(legacy_control_snapshot(&app), before);
+        assert!(app.state.workspaces.is_empty());
+        assert!(app.state.terminals.is_empty());
+        assert_eq!(app.terminal_runtimes.len(), 0);
+        assert!(!app.state.session_dirty);
+        assert!(app.session_save_deadline.is_none());
+        app.state.assert_invariants_for_test();
+    }
+}
+
+#[tokio::test]
+async fn runtime_snapshot_omits_identity_and_new_state_with_restored_inventory_is_fresh() {
+    // Pure-data ownership characterization, not an actual PTY handoff/import test.
+    let old = app_from_state(inventory_state());
+    let snapshot = crate::persist::capture(
+        &old.state.workspaces,
+        &old.state.terminals,
+        &old.terminal_runtimes,
+        old.state.active,
+        old.state.selected,
+        old.state.sidebar_width,
+        old.state.collapsed_sidebar_sections.clone(),
+        old.state.collapsed_space_keys.clone(),
+    );
+    let encoded = serde_json::to_string(&snapshot).unwrap();
+    assert!(!encoded.contains(&old.state.runtime_incarnation));
+    assert!(!encoded.contains("runtime_incarnation"));
+    assert!(!encoded.contains("runtime_session"));
+    let old_incarnation = old.state.runtime_incarnation.clone();
+    let mut restored = AppState::test_new();
+    assert_eq!(
+        restored.runtime_session,
+        crate::session::DEFAULT_SESSION_NAME
+    );
+    restored.workspaces = old.state.workspaces;
+    restored.active = old.state.active;
+    restored.selected = old.state.selected;
+    restored.ensure_test_terminals();
+    restored.assert_invariants_for_test();
+    let mut restored = app_from_state(restored);
+    assert_ne!(describe(&mut restored)["incarnation"], old_incarnation);
+}

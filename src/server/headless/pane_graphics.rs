@@ -73,9 +73,17 @@ impl HeadlessServer {
 
         let render_targets = render_targets(&self.clients, self.foreground_client_id);
         let mut app_view_size = None;
-        for (_, terminal_size, _, _, mode) in &render_targets {
+        for (client_id, terminal_size, _, _, mode) in &render_targets {
             if !matches!(mode, ClientConnectionMode::App) {
                 continue;
+            }
+            if self
+                .clients
+                .get(client_id)
+                .is_none_or(|client| client.embedded_app != self.app.state.embedded_app)
+            {
+                crate::render_prof::event("retained_graphics_fallback.mixed_app_profile");
+                return RetainedGraphicsOutcome::Fallback;
             }
             if app_view_size.is_some_and(|size| size != *terminal_size) {
                 crate::render_prof::event("retained_graphics_fallback.mixed_app_geometry");

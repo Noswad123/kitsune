@@ -464,9 +464,41 @@ fn validate_monolithic_integrations(config: &config::Config) -> io::Result<()> {
     Ok(())
 }
 
+fn validate_embedded_destination(
+    parent_socket: Option<&std::path::Path>,
+    target_socket: &std::path::Path,
+) -> io::Result<()> {
+    let Some(parent_socket) = parent_socket else {
+        return Ok(());
+    };
+    let same_socket = parent_socket == target_socket
+        || matches!(
+            (parent_socket.canonicalize(), target_socket.canonicalize()),
+            (Ok(parent), Ok(target)) if parent == target
+        );
+    if same_socket {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot embed the containing Kitsune session into itself; select a different session",
+        ));
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let cli_name = crate::product::cli_name();
     let raw_args: Vec<String> = std::env::args().collect();
+    match cli::maybe_run_remote(&raw_args)? {
+        cli::CommandOutcome::Handled(code) => std::process::exit(code),
+        cli::CommandOutcome::NotCli => {}
+    }
+    // Resolve the parent before --session changes routing. An explicit embedded
+    // attachment may nest, but must not recursively display its own runtime.
+    let parent_client_socket = (std::env::var(crate::product::RUNTIME_ENV_VAR)
+        .ok()
+        .as_deref()
+        == Some(crate::product::RUNTIME_ENV_VALUE))
+    .then(server::socket_paths::client_socket_path);
     let args = match session::configure_from_args(&raw_args) {
         Ok(args) => args,
         Err(err) => {
@@ -516,6 +548,25 @@ fn main() -> io::Result<()> {
 
     // Hidden client mode: connect to an existing server's client socket.
     if args.get(1).map(|s| s.as_str()) == Some("client") {
+        if matches!(args.get(2).map(String::as_str), Some("--help" | "-h")) && args.len() == 3 {
+            println!("Usage: {cli_name} [--session <name>] client [--embedded]");
+            println!("Attach to an existing server; --embedded omits the sidebar and uses server keybindings.");
+            return Ok(());
+        }
+        let launch_mode = match client::parse_launch_mode(&args[2..]) {
+            Ok(mode) => mode,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        };
+        if launch_mode == protocol::ClientLaunchMode::EmbeddedApp {
+            validate_embedded_destination(
+                parent_client_socket.as_deref(),
+                &server::socket_paths::client_socket_path(),
+            )?;
+            return client::run_embedded_client();
+        }
         let loaded_config = config::Config::load();
         exit_if_nested_disabled(&loaded_config.config);
         return client::run_client();
@@ -532,6 +583,10 @@ fn main() -> io::Result<()> {
         println!("       {cli_name} server stop");
         println!("       {cli_name} server reload-config");
         println!("       {cli_name} api <subcommand> ...");
+        println!(
+            "       {cli_name} remote describe <target> --session <name> [--binary <program>]"
+        );
+        println!("       {cli_name} remote focus-workspace <target> <workspace_id> --session <name> --expected-incarnation <token> [--binary <program>]");
         println!("       {cli_name} completion <shell>");
         println!("       {cli_name} config <subcommand> ...");
         println!("       {cli_name} workspace <subcommand> ...");
@@ -603,6 +658,10 @@ fn main() -> io::Result<()> {
         println!(
             "  {:<32} Run as headless server",
             format!("{cli_name} server")
+        );
+        println!(
+            "  {:<32} Attach without a sidebar, using server keybindings",
+            format!("{cli_name} client --embedded")
         );
         println!();
         println!("Options:");
@@ -819,6 +878,20 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_destination_rejects_self_attachment_but_allows_other_sessions() {
+        let parent = std::path::Path::new("/not-created/parent-client.sock");
+        let other = std::path::Path::new("/not-created/other-client.sock");
+        assert_eq!(
+            validate_embedded_destination(Some(parent), parent)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(validate_embedded_destination(Some(parent), other).is_ok());
+        assert!(validate_embedded_destination(None, parent).is_ok());
+    }
 
     #[test]
     fn monolithic_integrations_allow_default_and_presentation_only_sources() {

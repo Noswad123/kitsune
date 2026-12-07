@@ -15,6 +15,7 @@ mod integration;
 mod notification;
 mod pane;
 mod protocol_guard;
+mod remote;
 mod runtime;
 mod server;
 mod spec;
@@ -57,6 +58,10 @@ pub(crate) fn parse_env_assignment(raw: &str) -> Result<(String, String), String
 pub enum CommandOutcome {
     Handled(i32),
     NotCli,
+}
+
+pub(crate) fn maybe_run_remote(args: &[String]) -> std::io::Result<CommandOutcome> {
+    remote::maybe_run(args)
 }
 
 pub(super) fn print_read_response(response: &serde_json::Value) -> std::io::Result<i32> {

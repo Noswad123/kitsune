@@ -59,6 +59,8 @@ pub enum ClientLaunchMode {
     App,
     /// Direct terminal attach client.
     TerminalAttach,
+    /// Full app interaction without sidebar chrome, using the server's keymap.
+    EmbeddedApp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -957,6 +959,37 @@ mod tests {
     use ratatui::style::{Color, Modifier};
 
     // ---- Round-trip: ClientMessage ----
+
+    #[test]
+    fn embedded_launch_roundtrips_and_preserves_existing_launch_tags() {
+        for (tag, launch_mode) in [
+            ClientLaunchMode::App,
+            ClientLaunchMode::TerminalAttach,
+            ClientLaunchMode::EmbeddedApp,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let encoded =
+                bincode::serde::encode_to_vec(launch_mode, bincode::config::standard()).unwrap();
+            assert_eq!(encoded, vec![tag as u8]);
+            let message = ClientMessage::Hello {
+                version: PROTOCOL_VERSION,
+                cols: 80,
+                rows: 24,
+                cell_width_px: 0,
+                cell_height_px: 0,
+                requested_encoding: RenderEncoding::TerminalAnsi,
+                keybindings: ClientKeybindings::Server,
+                launch_mode,
+            };
+            let mut bytes = Vec::new();
+            write_message(&mut bytes, &message).unwrap();
+            let decoded: ClientMessage =
+                read_message(&mut bytes.as_slice(), MAX_FRAME_SIZE).unwrap();
+            assert_eq!(decoded, message);
+        }
+    }
 
     #[test]
     fn client_hello_roundtrip() {
