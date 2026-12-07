@@ -48,6 +48,10 @@ async fn runtime_control_empty_headless_dispatch_with_app_client_never_bootstrap
         } else {
             assert_eq!(response["result"]["type"], "runtime_description");
             assert_eq!(
+                response["result"]["runtime"]["embedded_attachment"],
+                serde_json::json!({"version":1})
+            );
+            assert_eq!(
                 response["result"]["runtime"]["workspaces"],
                 serde_json::json!([])
             );

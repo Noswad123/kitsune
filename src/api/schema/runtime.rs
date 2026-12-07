@@ -5,6 +5,14 @@ use serde::{Deserialize, Serialize};
 /// Compatibility contract for neutral runtime discovery and checked workspace focus.
 pub const RUNTIME_CONTROL_VERSION: u32 = 1;
 
+/// Compatibility contract for owner-checked embedded admission.
+pub const EMBEDDED_ATTACHMENT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct EmbeddedAttachmentDescriptor {
+    pub version: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RuntimeControlDescriptor {
     pub version: u32,
@@ -13,6 +21,8 @@ pub struct RuntimeControlDescriptor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RuntimeDescription {
     pub runtime_control: RuntimeControlDescriptor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded_attachment: Option<EmbeddedAttachmentDescriptor>,
     pub incarnation: String,
     pub session: String,
     pub version: String,
@@ -47,6 +57,33 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn embedded_descriptor_is_optional_and_does_not_gate_runtime_control() {
+        let old = json!({
+            "runtime_control":{"version":1}, "incarnation":"owner", "session":"default",
+            "version":"build", "protocol":18, "focused_workspace_id":null, "workspaces":[]
+        });
+        let runtime: RuntimeDescription = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(runtime.embedded_attachment, None);
+        assert_eq!(serde_json::to_value(&runtime).unwrap(), old);
+        for version in [EMBEDDED_ATTACHMENT_VERSION, 99] {
+            let mut advertised = old.clone();
+            advertised["embedded_attachment"] = json!({"version":version});
+            let runtime: RuntimeDescription = serde_json::from_value(advertised.clone()).unwrap();
+            assert_eq!(runtime.runtime_control.version, RUNTIME_CONTROL_VERSION);
+            assert_eq!(
+                runtime.embedded_attachment,
+                Some(EmbeddedAttachmentDescriptor { version })
+            );
+            assert_eq!(serde_json::to_value(runtime).unwrap(), advertised);
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(RuntimeDescription)).unwrap();
+        assert!(!schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("embedded_attachment")));
+    }
+
+    #[test]
     fn runtime_methods_and_responses_have_public_wire_names() {
         let describe = Request {
             id: "describe".into(),
@@ -63,6 +100,7 @@ mod tests {
         let request: Request = serde_json::from_value(focus.clone()).unwrap();
         assert_eq!(serde_json::to_value(request).unwrap(), focus);
         let runtime = RuntimeDescription {
+            embedded_attachment: None,
             runtime_control: RuntimeControlDescriptor {
                 version: RUNTIME_CONTROL_VERSION,
             },

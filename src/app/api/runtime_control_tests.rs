@@ -54,6 +54,8 @@ async fn runtime_describe_is_stable_atomic_neutral_and_uses_captured_session() {
     assert_eq!(legacy_control_snapshot(&app), before);
     assert_eq!(runtime["session"], "captured-session");
     assert_eq!(runtime["runtime_control"], json!({"version":1}));
+    assert!(!app.state.embedded_attachment_available);
+    assert!(runtime.get("embedded_attachment").is_none());
     assert_eq!(runtime["version"], crate::build_info::version());
     assert_eq!(runtime["protocol"], crate::protocol::PROTOCOL_VERSION);
     uuid::Uuid::parse_str(runtime["incarnation"].as_str().unwrap()).unwrap();

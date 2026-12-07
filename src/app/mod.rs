@@ -492,6 +492,7 @@ impl App {
 
         let mut state = AppState {
             runtime_incarnation: uuid::Uuid::new_v4().to_string(),
+            embedded_attachment_available: false,
             runtime_session: crate::session::active_name()
                 .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.into()),
             external_agent_management: crate::config::external_agent_management(),

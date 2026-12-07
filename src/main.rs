@@ -499,6 +499,47 @@ fn main() -> io::Result<()> {
         .as_deref()
         == Some(crate::product::RUNTIME_ENV_VALUE))
     .then(server::socket_paths::client_socket_path);
+    // Validate hidden client options before global session extraction can mistake
+    // a malformed fence value for a routing flag. Equals-form values stay opaque.
+    let mut index = 1;
+    while index < raw_args.len() {
+        if raw_args[index] == "--session" {
+            index += 2;
+        } else if raw_args[index].starts_with("--session=") {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    if raw_args.get(index).map(String::as_str) == Some("client") {
+        let mut client_args = Vec::new();
+        index += 1;
+        while index < raw_args.len() {
+            let arg = &raw_args[index];
+            if arg == "--session" {
+                index += 2;
+                continue;
+            }
+            if arg.starts_with("--session=") {
+                index += 1;
+                continue;
+            }
+            client_args.push(arg.clone());
+            index += 1;
+            if arg == "--expected-incarnation" {
+                if let Some(value) = raw_args.get(index) {
+                    client_args.push(value.clone());
+                    index += 1;
+                }
+            }
+        }
+        if !matches!(client_args.as_slice(), [arg] if matches!(arg.as_str(), "--help" | "-h")) {
+            if let Err(err) = client::parse_launch_options(&client_args) {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        }
+    }
     let args = match session::configure_from_args(&raw_args) {
         Ok(args) => args,
         Err(err) => {
@@ -549,23 +590,24 @@ fn main() -> io::Result<()> {
     // Hidden client mode: connect to an existing server's client socket.
     if args.get(1).map(|s| s.as_str()) == Some("client") {
         if matches!(args.get(2).map(String::as_str), Some("--help" | "-h")) && args.len() == 3 {
-            println!("Usage: {cli_name} [--session <name>] client [--embedded]");
+            println!("Usage: {cli_name} [--session <name>] client [--embedded [--expected-incarnation TOKEN]]");
             println!("Attach to an existing server; --embedded omits the sidebar and uses server keybindings.");
+            println!("--expected-incarnation fences embedded admission to the selected owner; use =TOKEN for leading-dash tokens.");
             return Ok(());
         }
-        let launch_mode = match client::parse_launch_mode(&args[2..]) {
-            Ok(mode) => mode,
+        let launch = match client::parse_launch_options(&args[2..]) {
+            Ok(options) => options,
             Err(err) => {
                 eprintln!("error: {err}");
                 std::process::exit(2);
             }
         };
-        if launch_mode == protocol::ClientLaunchMode::EmbeddedApp {
+        if launch.mode == protocol::ClientLaunchMode::EmbeddedApp {
             validate_embedded_destination(
                 parent_client_socket.as_deref(),
                 &server::socket_paths::client_socket_path(),
             )?;
-            return client::run_embedded_client();
+            return client::run_embedded_client(launch.expected_incarnation);
         }
         let loaded_config = config::Config::load();
         exit_if_nested_disabled(&loaded_config.config);

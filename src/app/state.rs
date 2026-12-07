@@ -1449,6 +1449,8 @@ pub(crate) struct PaneFocusTarget {
 pub struct AppState {
     /// Fresh owner identity, never exported to persistence or handoff snapshots.
     pub(crate) runtime_incarnation: String,
+    /// Nonpersistent capability enabled only by a bound headless client transport.
+    pub(crate) embedded_attachment_available: bool,
     pub(crate) runtime_session: String,
     /// Frozen startup ownership policy, independent of external runtime health.
     pub(crate) external_agent_management: bool,
@@ -1812,6 +1814,7 @@ impl AppState {
     pub fn test_new() -> Self {
         Self {
             runtime_incarnation: uuid::Uuid::new_v4().to_string(),
+            embedded_attachment_available: false,
             runtime_session: crate::session::DEFAULT_SESSION_NAME.into(),
             external_agent_management: false,
             terminals: std::collections::HashMap::new(),

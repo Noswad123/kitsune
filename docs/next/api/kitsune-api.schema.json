@@ -6081,6 +6081,19 @@
           ],
           "type": "string"
         },
+        "EmbeddedAttachmentDescriptor": {
+          "properties": {
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "version"
+          ],
+          "type": "object"
+        },
         "EventData": {
           "oneOf": [
             {
@@ -8898,6 +8911,16 @@
         },
         "RuntimeDescription": {
           "properties": {
+            "embedded_attachment": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/EmbeddedAttachmentDescriptor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "focused_workspace_id": {
               "type": [
                 "string",

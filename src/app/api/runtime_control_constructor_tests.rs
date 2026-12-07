@@ -93,6 +93,10 @@ fn describe(app: &mut App) -> Value {
     let runtime = response["result"]["runtime"].clone();
     let incarnation = uuid::Uuid::parse_str(runtime["incarnation"].as_str().unwrap()).unwrap();
     assert_eq!(incarnation.get_version_num(), 4);
+    assert_eq!(
+        runtime.get("embedded_attachment").is_some(),
+        app.state.embedded_attachment_available
+    );
     assert!(app.state.workspaces.is_empty());
     assert!(app.state.terminals.is_empty());
     assert_eq!(app.terminal_runtimes.len(), 0);
@@ -120,6 +124,8 @@ fn assert_payload_omits_identity(payload: &[u8], runtime: &Value) {
         "runtime_incarnation",
         "runtime_session",
         "runtime_control",
+        "embedded_attachment_available",
+        "embedded_attachment",
         "\"incarnation\"",
         "\"session\"",
     ] {
@@ -138,6 +144,11 @@ async fn runtime_app_constructor_captures_session_and_empty_persisted_restore_ge
         env.session(session);
         let mut source = construct(&config, true);
         let runtime = describe(&mut source);
+        assert!(!source.state.embedded_attachment_available);
+        assert!(runtime.get("embedded_attachment").is_none());
+        // Model an advertised source so omission is checked with the flag enabled.
+        source.state.embedded_attachment_available = true;
+        let runtime = describe(&mut source);
         assert_eq!(runtime["session"], session.unwrap_or("default"));
         assert_eq!(describe(&mut source), runtime);
         source.state.sidebar_width = config.ui.sidebar_width + 1;
@@ -152,6 +163,8 @@ async fn runtime_app_constructor_captures_session_and_empty_persisted_restore_ge
         // The marker proves App::new read the fixture snapshot, not just an empty fallback.
         assert_eq!(restored.state.sidebar_width, config.ui.sidebar_width + 1);
         let restored_runtime = describe(&mut restored);
+        assert!(!restored.state.embedded_attachment_available);
+        assert!(restored_runtime.get("embedded_attachment").is_none());
         assert_ne!(restored_runtime["incarnation"], runtime["incarnation"]);
         assert_eq!(restored_runtime["session"], runtime["session"]);
         assert_eq!(describe(&mut restored), restored_runtime);
@@ -165,6 +178,7 @@ async fn runtime_app_constructor_captures_session_and_empty_persisted_restore_ge
         assert_eq!(describe(&mut restored), restored_runtime);
         let mut fresh = construct(&config, true);
         let fresh_runtime = describe(&mut fresh);
+        assert!(!fresh.state.embedded_attachment_available);
         assert_ne!(fresh_runtime["incarnation"], runtime["incarnation"]);
         assert_ne!(
             fresh_runtime["incarnation"],
@@ -189,6 +203,8 @@ async fn runtime_handoff_constructor_imports_empty_manifest_with_fresh_captured_
     for session in [None, Some("handoff-named")] {
         env.session(session);
         let mut source = construct(&config, true);
+        assert!(!source.state.embedded_attachment_available);
+        source.state.embedded_attachment_available = true;
         let runtime = describe(&mut source);
         source.state.sidebar_width = config.ui.sidebar_width + 1;
         let manifest =
@@ -214,6 +230,8 @@ async fn runtime_handoff_constructor_imports_empty_manifest_with_fresh_captured_
         assert!(!replacement.no_session);
         assert_eq!(replacement.state.sidebar_width, config.ui.sidebar_width + 1);
         let replacement_runtime = describe(&mut replacement);
+        assert!(!replacement.state.embedded_attachment_available);
+        assert!(replacement_runtime.get("embedded_attachment").is_none());
         assert_ne!(replacement_runtime["incarnation"], runtime["incarnation"]);
         assert_eq!(replacement_runtime["session"], session.unwrap_or("default"));
         env.session(Some("changed-after-handoff"));

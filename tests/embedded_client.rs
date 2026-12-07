@@ -31,6 +31,7 @@ impl Fixture {
         let mut command = Command::new(env!("CARGO_BIN_EXE_kitsune"));
         command
             .args(args)
+            .env("HOME", self.0.join("home"))
             .env("KITSUNE_SOCKET_PATH", self.0.join("p.sock"))
             .env("KITSUNE_CLIENT_SOCKET_PATH", self.0.join("p-client.sock"))
             .env("KITSUNE_CONFIG_PATH", self.0.join("config.toml"))
@@ -107,6 +108,7 @@ fn embedded_client_validates_arguments_before_config_or_socket_access() {
     let output = fixture.run(&mut fixture.command(&["client", "--help"]));
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("--embedded"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("--expected-incarnation"));
     assert_eq!(
         fs::read_to_string(fixture.0.join("config.toml")).unwrap(),
         "[malformed TOML"

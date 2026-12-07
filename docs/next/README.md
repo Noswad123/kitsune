@@ -135,6 +135,13 @@ actual build/protocol versions, the focused workspace ID, and a neutral workspac
 inventory. The incarnation is stable for that running owner and changes after
 restart or handoff; it is not persisted with workspaces.
 
+When a guarded client transport is bound, the same snapshot also advertises
+`embedded_attachment: {"version":1}`. This is separate from runtime-control v1
+and the older `embedded_app` capability: it promises expected-owner admission
+before successful Welcome or client registration. Missing or unsupported
+attachment descriptors are not permission to downgrade a guarded attachment.
+Ordinary runtime discovery/control can still work without that descriptor.
+
 To change that session's shared workspace focus, use an exact workspace ID and
 incarnation returned by discovery:
 
@@ -201,6 +208,24 @@ Explicit embedded attachment may nest into a different session, but attachment
 to the containing session itself is rejected. Ordinary nested launches retain
 their existing guard. This is the remote-side prerequisite only: grouped machine
 navigation and an outer-control keybinding are not implemented yet.
+
+For an attachment derived from discovery, require the exact runtime owner:
+
+```sh
+kitsune --session <name> client --embedded --expected-incarnation <token>
+```
+
+Use the incarnation from `api describe`. A stale or malformed fence is rejected
+before client registration, foreground changes, or default-shell bootstrap; it
+never retries unfenced. A matching owner follows normal embedded attachment,
+including the usual configured default shell for an empty session. The token is
+opaque, nonempty, at most 256 bytes, and cannot contain control characters. Use
+`--expected-incarnation=<token>` if it begins with a dash. A fence is valid only
+with `--embedded`; existing explicit unfenced embedding remains available.
+
+Incarnation is an ownership/freshness fence, not authentication. Existing socket
+permissions still apply. This local entry point does not establish SSH-PTY
+ownership, self-SSH safety, or machine-sidebar composition by itself.
 
 ## Terminal Navigation
 

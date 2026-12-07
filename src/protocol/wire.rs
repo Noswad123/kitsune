@@ -407,6 +407,17 @@ pub enum ClientMessage {
         /// Replace an existing writable controller for this terminal.
         takeover: bool,
     },
+
+    /// Owner-checked embedded admission; mode and server keybindings are intrinsic.
+    EmbeddedHello {
+        version: u32,
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+        requested_encoding: RenderEncoding,
+        expected_incarnation: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -959,6 +970,91 @@ mod tests {
     use ratatui::style::{Color, Modifier};
 
     // ---- Round-trip: ClientMessage ----
+
+    #[test]
+    fn ordinary_hello_payload_bytes_remain_unchanged() {
+        for (mode_tag, launch_mode) in [
+            ClientLaunchMode::App,
+            ClientLaunchMode::TerminalAttach,
+            ClientLaunchMode::EmbeddedApp,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (encoding_tag, requested_encoding) in
+                [RenderEncoding::SemanticFrame, RenderEncoding::TerminalAnsi]
+                    .into_iter()
+                    .enumerate()
+            {
+                for keybindings in [
+                    ClientKeybindings::Server,
+                    ClientKeybindings::Local {
+                        keys_toml: "keys".into(),
+                    },
+                ] {
+                    let mut golden = vec![0, 18, 80, 24, 8, 16, encoding_tag as u8];
+                    match &keybindings {
+                        ClientKeybindings::Server => golden.push(0),
+                        ClientKeybindings::Local { .. } => {
+                            golden.extend_from_slice(&[1, 4, b'k', b'e', b'y', b's'])
+                        }
+                    }
+                    golden.push(mode_tag as u8);
+                    let hello = ClientMessage::Hello {
+                        version: 18,
+                        cols: 80,
+                        rows: 24,
+                        cell_width_px: 8,
+                        cell_height_px: 16,
+                        requested_encoding,
+                        keybindings,
+                        launch_mode,
+                    };
+                    assert_eq!(
+                        bincode::serde::encode_to_vec(&hello, bincode::config::standard()).unwrap(),
+                        golden
+                    );
+                    let mut framed = Vec::new();
+                    write_message(&mut framed, &hello).unwrap();
+                    assert_eq!(&framed[..4], &(golden.len() as u32).to_le_bytes());
+                    assert_eq!(&framed[4..], golden);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_hello_tag_ten_roundtrip_requires_owner_field() {
+        let message = ClientMessage::EmbeddedHello {
+            version: PROTOCOL_VERSION,
+            cols: 80,
+            rows: 24,
+            cell_width_px: 8,
+            cell_height_px: 16,
+            requested_encoding: RenderEncoding::TerminalAnsi,
+            expected_incarnation: "owner".into(),
+        };
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &message).unwrap();
+        assert_eq!(
+            &bytes[4..],
+            &[10, 18, 80, 24, 8, 16, 1, 5, b'o', b'w', b'n', b'e', b'r']
+        );
+        assert_eq!(
+            read_message::<_, ClientMessage>(&mut bytes.as_slice(), MAX_FRAME_SIZE).unwrap(),
+            message
+        );
+        let missing_owner = [7, 0, 0, 0, 10, 18, 80, 24, 8, 16, 1];
+        assert!(
+            read_message::<_, ClientMessage>(&mut missing_owner.as_slice(), MAX_FRAME_SIZE)
+                .is_err()
+        );
+        assert!(serde_json::from_value::<ClientMessage>(serde_json::json!({
+            "EmbeddedHello": {"version":18,"cols":80,"rows":24,"cell_width_px":8,
+                "cell_height_px":16,"requested_encoding":"TerminalAnsi"}
+        }))
+        .is_err());
+    }
 
     #[test]
     fn embedded_launch_roundtrips_and_preserves_existing_launch_tags() {

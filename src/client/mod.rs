@@ -751,34 +751,54 @@ fn set_handshake_recv_timeout(
         .map_err(ClientError::ConnectionFailed)
 }
 
-/// Performs the client→server handshake.
-///
-/// Sends Hello with the terminal size and protocol version, reads the Welcome
-/// response. Returns Ok(()) on success, or an error if the server rejects us.
-fn do_handshake(
-    stream: &mut LocalStream,
+/// Validated launch intent plus the terminal geometry sent during admission.
+struct HandshakeRequest {
     cols: u16,
     rows: u16,
     cell_width_px: u32,
     cell_height_px: u32,
     requested_encoding: RenderEncoding,
-    launch_mode: ClientLaunchMode,
+    launch: ClientLaunchOptions,
+}
+
+impl HandshakeRequest {
+    fn hello(self) -> io::Result<ClientMessage> {
+        self.launch.validate()?;
+        if let Some(expected_incarnation) = self.launch.expected_incarnation {
+            return Ok(ClientMessage::EmbeddedHello {
+                version: PROTOCOL_VERSION,
+                cols: self.cols,
+                rows: self.rows,
+                cell_width_px: self.cell_width_px,
+                cell_height_px: self.cell_height_px,
+                requested_encoding: self.requested_encoding,
+                expected_incarnation,
+            });
+        }
+        Ok(ClientMessage::Hello {
+            version: PROTOCOL_VERSION,
+            cols: self.cols,
+            rows: self.rows,
+            cell_width_px: self.cell_width_px,
+            cell_height_px: self.cell_height_px,
+            requested_encoding: self.requested_encoding,
+            keybindings: requested_keybindings(self.launch.mode),
+            launch_mode: self.launch.mode,
+        })
+    }
+}
+
+/// Sends one Hello and reads Welcome without retrying or downgrading admission.
+fn do_handshake(
+    stream: &mut LocalStream,
+    request: HandshakeRequest,
 ) -> Result<RenderEncoding, ClientError> {
+    let hello = request.hello().map_err(ClientError::ConnectionFailed)?;
     stream
         .set_nonblocking(false)
         .map_err(ClientError::ConnectionFailed)?;
 
     // Send Hello.
-    let hello = ClientMessage::Hello {
-        version: PROTOCOL_VERSION,
-        cols,
-        rows,
-        cell_width_px,
-        cell_height_px,
-        requested_encoding,
-        keybindings: requested_keybindings(launch_mode),
-        launch_mode,
-    };
     protocol::write_message(stream, &hello)
         .map_err(|e| ClientError::ConnectionFailed(io::Error::other(e.to_string())))?;
 
@@ -842,7 +862,7 @@ enum ClientLoopEvent {
 pub fn run_client() -> io::Result<()> {
     run_client_with_mode(
         requested_render_encoding(),
-        ClientLaunchMode::App,
+        ClientLaunchOptions::APP,
         None,
         None,
         "connecting to server",
@@ -851,25 +871,85 @@ pub fn run_client() -> io::Result<()> {
 
 /// Attach to an existing runtime without sidebar chrome or a local keymap.
 /// This never starts, upgrades, or replaces the server.
-pub fn run_embedded_client() -> io::Result<()> {
+pub fn run_embedded_client(expected_incarnation: Option<String>) -> io::Result<()> {
     run_client_with_mode(
         requested_render_encoding(),
-        ClientLaunchMode::EmbeddedApp,
+        ClientLaunchOptions {
+            mode: ClientLaunchMode::EmbeddedApp,
+            expected_incarnation,
+        },
         None,
         None,
         "embedding existing session",
     )
 }
 
-pub(crate) fn parse_launch_mode(args: &[String]) -> io::Result<ClientLaunchMode> {
-    match args {
-        [] => Ok(ClientLaunchMode::App),
-        [arg] if arg == "--embedded" => Ok(ClientLaunchMode::EmbeddedApp),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "usage: kitsune client [--embedded] (optionally with --session <name>)",
-        )),
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClientLaunchOptions {
+    pub(crate) mode: ClientLaunchMode,
+    pub(crate) expected_incarnation: Option<String>,
+}
+
+impl ClientLaunchOptions {
+    const APP: Self = Self {
+        mode: ClientLaunchMode::App,
+        expected_incarnation: None,
+    };
+    const TERMINAL_ATTACH: Self = Self {
+        mode: ClientLaunchMode::TerminalAttach,
+        expected_incarnation: None,
+    };
+
+    fn validate(&self) -> io::Result<()> {
+        if let Some(token) = &self.expected_incarnation {
+            if self.mode != ClientLaunchMode::EmbeddedApp
+                || token.is_empty()
+                || token.len() > 256
+                || token.chars().any(char::is_control)
+            {
+                return Err(client_launch_usage());
+            }
+        }
+        Ok(())
     }
+}
+
+fn client_launch_usage() -> io::Error {
+    io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: kitsune client [--embedded [--expected-incarnation TOKEN]] (optionally with --session <name>; use --expected-incarnation=TOKEN for leading-dash tokens)",
+        )
+}
+
+pub(crate) fn parse_launch_options(args: &[String]) -> io::Result<ClientLaunchOptions> {
+    let mut options = ClientLaunchOptions::APP;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--embedded" && options.mode == ClientLaunchMode::App {
+            options.mode = ClientLaunchMode::EmbeddedApp;
+        } else {
+            let token = if arg == "--expected-incarnation" {
+                let token = args.next().ok_or_else(client_launch_usage)?;
+                if token.starts_with('-') {
+                    return Err(client_launch_usage());
+                }
+                token.as_str()
+            } else if let Some(token) = arg.strip_prefix("--expected-incarnation=") {
+                token
+            } else {
+                return Err(client_launch_usage());
+            };
+            if options
+                .expected_incarnation
+                .replace(token.to_owned())
+                .is_some()
+            {
+                return Err(client_launch_usage());
+            }
+        }
+    }
+    options.validate()?;
+    Ok(options)
 }
 
 /// Runs a direct terminal attach client.
@@ -877,7 +957,7 @@ pub(crate) fn parse_launch_mode(args: &[String]) -> io::Result<ClientLaunchMode>
 pub fn run_terminal_attach(terminal_id: String, takeover: bool) -> io::Result<()> {
     run_client_with_mode(
         RenderEncoding::TerminalAnsi,
-        ClientLaunchMode::TerminalAttach,
+        ClientLaunchOptions::TERMINAL_ATTACH,
         Some((terminal_id, takeover)),
         Some(AttachEscapeState::default()),
         "attaching to terminal",
@@ -971,12 +1051,14 @@ fn connect_terminal_session_stream(
 
     match do_handshake(
         &mut stream,
-        cols,
-        rows,
-        0,
-        0,
-        RenderEncoding::TerminalAnsi,
-        ClientLaunchMode::TerminalAttach,
+        HandshakeRequest {
+            cols,
+            rows,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            requested_encoding: RenderEncoding::TerminalAnsi,
+            launch: ClientLaunchOptions::TERMINAL_ATTACH,
+        },
     ) {
         Ok(RenderEncoding::TerminalAnsi) => {}
         Ok(encoding) => {
@@ -1153,11 +1235,12 @@ fn terminal_control_command_from_json(raw: &str) -> Result<ClientMessage, String
 
 fn run_client_with_mode(
     requested_encoding: RenderEncoding,
-    launch_mode: ClientLaunchMode,
+    launch: ClientLaunchOptions,
     attach_request: Option<(String, bool)>,
     attach_escape: Option<AttachEscapeState>,
     log_message: &'static str,
 ) -> io::Result<()> {
+    launch.validate()?;
     init_logging();
 
     let loaded_config = crate::config::Config::load();
@@ -1166,7 +1249,7 @@ fn run_client_with_mode(
     let mouse_scroll_lines = loaded_config.config.ui.mouse_scroll_lines();
     let redraw_on_focus_gained = loaded_config.config.ui.redraw_on_focus_gained;
     let host_cursor = loaded_config.config.ui.host_cursor;
-    let direct_attach_requested = launch_mode == ClientLaunchMode::TerminalAttach;
+    let direct_attach_requested = launch.mode == ClientLaunchMode::TerminalAttach;
     #[cfg(unix)]
     let remote_image_paste_key = client_remote_image_paste_key(&loaded_config.config);
     let kitty_graphics_enabled = attachment_allows_kitty_graphics(direct_attach_requested);
@@ -1203,12 +1286,14 @@ fn run_client_with_mode(
     // Perform handshake while the stream is still in blocking mode.
     let negotiated_encoding = match do_handshake(
         &mut stream,
-        cols,
-        rows,
-        cell_width_px,
-        cell_height_px,
-        requested_encoding,
-        launch_mode,
+        HandshakeRequest {
+            cols,
+            rows,
+            cell_width_px,
+            cell_height_px,
+            requested_encoding,
+            launch,
+        },
     ) {
         Ok(encoding) => encoding,
         Err(err) => {
@@ -2238,10 +2323,13 @@ mod tests {
 
     #[test]
     fn embedded_launch_arguments_are_explicit_and_reject_unknown_combinations() {
-        assert_eq!(parse_launch_mode(&[]).unwrap(), ClientLaunchMode::App);
+        assert_eq!(parse_launch_options(&[]).unwrap(), ClientLaunchOptions::APP);
         assert_eq!(
-            parse_launch_mode(&["--embedded".into()]).unwrap(),
-            ClientLaunchMode::EmbeddedApp
+            parse_launch_options(&["--embedded".into()]).unwrap(),
+            ClientLaunchOptions {
+                mode: ClientLaunchMode::EmbeddedApp,
+                expected_incarnation: None
+            }
         );
         for args in [
             vec!["--unknown".into()],
@@ -2249,11 +2337,156 @@ mod tests {
             vec!["--embedded".into(), "--no-session".into()],
             vec!["--embedded=true".into()],
             vec!["--".into(), "--embedded".into()],
+            vec!["--expected-incarnation=owner".into()],
+            vec!["--embedded".into(), "--expected-incarnation".into()],
+            vec!["--embedded".into(), "--expected-incarnation=".into()],
+            vec![
+                "--embedded".into(),
+                "--expected-incarnation".into(),
+                "--session=owner".into(),
+            ],
+            vec![
+                "--embedded".into(),
+                "--expected-incarnation=a".into(),
+                "--expected-incarnation=b".into(),
+            ],
+            vec!["--embedded".into(), "--expected-incarnation=a\nb".into()],
+            vec![
+                "--embedded".into(),
+                format!("--expected-incarnation={}", "x".repeat(257)),
+            ],
+            vec![
+                "--embedded".into(),
+                format!("--expected-incarnation={}", "\u{e9}".repeat(129)),
+            ],
         ] {
             assert_eq!(
-                parse_launch_mode(&args).unwrap_err().kind(),
+                parse_launch_options(&args).unwrap_err().kind(),
                 io::ErrorKind::InvalidInput
             );
+        }
+    }
+
+    #[test]
+    fn fenced_launch_preserves_opaque_values_in_either_order() {
+        for token in [
+            " owner ' ; $HOME ",
+            "--session=not-routing",
+            &"x".repeat(256),
+        ] {
+            for args in [
+                vec![
+                    "--embedded".into(),
+                    format!("--expected-incarnation={token}"),
+                ],
+                vec![
+                    format!("--expected-incarnation={token}"),
+                    "--embedded".into(),
+                ],
+            ] {
+                let launch = parse_launch_options(&args).unwrap();
+                assert_eq!(launch.mode, ClientLaunchMode::EmbeddedApp);
+                assert_eq!(launch.expected_incarnation.as_deref(), Some(token));
+            }
+            if !token.starts_with('-') {
+                for args in [
+                    vec![
+                        "--embedded".into(),
+                        "--expected-incarnation".into(),
+                        token.into(),
+                    ],
+                    vec![
+                        "--expected-incarnation".into(),
+                        token.into(),
+                        "--embedded".into(),
+                    ],
+                ] {
+                    assert_eq!(
+                        parse_launch_options(&args)
+                            .unwrap()
+                            .expected_incarnation
+                            .as_deref(),
+                        Some(token)
+                    );
+                }
+            }
+        }
+        for token in ["\0", "\r", "\t", "\u{7f}", "\u{85}"] {
+            assert!(parse_launch_options(&[
+                "--embedded".into(),
+                format!("--expected-incarnation={token}")
+            ])
+            .is_err());
+        }
+    }
+
+    fn handshake_request(launch: ClientLaunchOptions) -> HandshakeRequest {
+        HandshakeRequest {
+            cols: 91,
+            rows: 37,
+            cell_width_px: 8,
+            cell_height_px: 16,
+            requested_encoding: RenderEncoding::TerminalAnsi,
+            launch,
+        }
+    }
+
+    #[test]
+    fn guarded_request_only_sends_embedded_hello_without_local_keymap() {
+        let _guard = env_lock().lock().unwrap();
+        let _env = EnvVarGuard::set(crate::remote::REMOTE_KEYBINDINGS_ENV_VAR, "local");
+        let message = handshake_request(ClientLaunchOptions {
+            mode: ClientLaunchMode::EmbeddedApp,
+            expected_incarnation: Some(" --session=opaque ".into()),
+        })
+        .hello()
+        .unwrap();
+        assert!(matches!(message, ClientMessage::EmbeddedHello {
+            version: PROTOCOL_VERSION,
+            cols: 91, rows: 37, cell_width_px: 8, cell_height_px: 16,
+            requested_encoding: RenderEncoding::TerminalAnsi,
+            expected_incarnation,
+        } if expected_incarnation == " --session=opaque "));
+    }
+
+    #[test]
+    fn handshake_rejects_invalid_fence_mode_instead_of_discarding_it() {
+        for mode in [ClientLaunchMode::App, ClientLaunchMode::TerminalAttach] {
+            assert_eq!(
+                handshake_request(ClientLaunchOptions {
+                    mode,
+                    expected_incarnation: Some("owner".into()),
+                })
+                .hello()
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn unfenced_requests_preserve_ordinary_hello_payloads() {
+        for mode in [
+            ClientLaunchMode::App,
+            ClientLaunchMode::TerminalAttach,
+            ClientLaunchMode::EmbeddedApp,
+        ] {
+            let _guard = env_lock().lock().unwrap();
+            let _env = EnvVarGuard::set(crate::remote::REMOTE_KEYBINDINGS_ENV_VAR, "server");
+            let message = handshake_request(ClientLaunchOptions {
+                mode,
+                expected_incarnation: None,
+            })
+            .hello()
+            .unwrap();
+            assert!(matches!(message, ClientMessage::Hello {
+                version: PROTOCOL_VERSION,
+                cols: 91, rows: 37, cell_width_px: 8, cell_height_px: 16,
+                requested_encoding: RenderEncoding::TerminalAnsi,
+                keybindings: ClientKeybindings::Server,
+                launch_mode,
+            } if launch_mode == mode));
         }
     }
 

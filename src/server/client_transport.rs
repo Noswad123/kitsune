@@ -434,13 +434,14 @@ fn set_client_recv_timeout(
 
 /// Handles the client handshake on a blocking thread.
 ///
-/// Reads the `Hello` message, validates the version, sends `Welcome`,
-/// and then enters a read loop forwarding messages to the server event channel.
+/// Validates `Hello` or owner-checked `EmbeddedHello` before sending `Welcome`,
+/// then enters a read loop forwarding messages to the server event channel.
 pub(crate) fn handle_client_handshake(
     mut stream: LocalStream,
     client_id: u64,
     server_event_tx: &mpsc::Sender<ServerEvent>,
     should_quit: &Arc<AtomicBool>,
+    expected_owner: &str,
 ) -> io::Result<()> {
     // Reset to blocking mode — the accept loop sets nonblocking but
     // the handshake thread needs blocking I/O for read_message/write_message.
@@ -470,6 +471,67 @@ pub(crate) fn handle_client_handshake(
         }
     };
 
+    // Version rejection precedes owner validation for both handshake forms.
+    let version = match &hello {
+        ClientMessage::Hello { version, .. } | ClientMessage::EmbeddedHello { version, .. } => {
+            Some(*version)
+        }
+        _ => None,
+    };
+    if let Some(version) = version {
+        if let protocol::VersionCheck::Incompatible(reason) =
+            protocol::check_client_version(version)
+        {
+            let _ = protocol::write_message(
+                &mut stream,
+                &ServerMessage::Welcome {
+                    version: PROTOCOL_VERSION,
+                    encoding: RenderEncoding::SemanticFrame,
+                    error: Some(reason),
+                },
+            );
+            return Ok(());
+        }
+    }
+    let hello = match hello {
+        ClientMessage::EmbeddedHello {
+            version,
+            cols,
+            rows,
+            cell_width_px,
+            cell_height_px,
+            requested_encoding,
+            expected_incarnation,
+        } => {
+            if expected_incarnation.is_empty()
+                || expected_incarnation.len() > 256
+                || expected_incarnation.chars().any(char::is_control)
+                || expected_incarnation != expected_owner
+            {
+                let _ = protocol::write_message(
+                    &mut stream,
+                    &ServerMessage::Welcome {
+                        version: PROTOCOL_VERSION,
+                        encoding: RenderEncoding::SemanticFrame,
+                        error: Some("invalid or stale expected runtime incarnation".to_owned()),
+                    },
+                );
+                return Ok(());
+            }
+            ClientMessage::Hello {
+                version,
+                cols,
+                rows,
+                cell_width_px,
+                cell_height_px,
+                requested_encoding,
+                keybindings: ClientKeybindings::Server,
+                launch_mode: ClientLaunchMode::EmbeddedApp,
+            }
+        }
+        hello => hello,
+    };
+
     let (
         client_cols,
         client_rows,
@@ -481,7 +543,7 @@ pub(crate) fn handle_client_handshake(
         embedded_app,
     ) = match hello {
         ClientMessage::Hello {
-            version,
+            version: _,
             cols,
             rows,
             cell_width_px,
@@ -490,21 +552,6 @@ pub(crate) fn handle_client_handshake(
             keybindings,
             launch_mode,
         } => {
-            // Version check.
-            match protocol::check_client_version(version) {
-                protocol::VersionCheck::Compatible => {}
-                protocol::VersionCheck::Incompatible(reason) => {
-                    // Send rejection Welcome.
-                    let welcome = ServerMessage::Welcome {
-                        version: PROTOCOL_VERSION,
-                        encoding: RenderEncoding::SemanticFrame,
-                        error: Some(reason),
-                    };
-                    let _ = protocol::write_message(&mut stream, &welcome);
-                    return Ok(());
-                }
-            }
-
             // Embedded apps always use server bindings, including when a caller
             // supplies a local profile. Do not parse or install that profile.
             let embedded_app = launch_mode == ClientLaunchMode::EmbeddedApp;
@@ -797,9 +844,10 @@ fn client_read_loop(
                 row,
                 modifiers,
             },
-            ClientMessage::Hello { .. } => {
-                // Duplicate Hello — ignore.
-                continue;
+            ClientMessage::Hello { .. } | ClientMessage::EmbeddedHello { .. } => {
+                let _ =
+                    server_event_tx.blocking_send(ServerEvent::ClientDisconnected { client_id });
+                break;
             }
         };
 
@@ -822,7 +870,15 @@ mod tests {
 
     impl Drop for TestSocketPath {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+            if let Err(error) = std::fs::remove_file(&self.0) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    if std::thread::panicking() {
+                        eprintln!("transport socket cleanup failed at {:?}: {error}", self.0);
+                    } else {
+                        panic!("transport socket cleanup failed at {:?}: {error}", self.0);
+                    }
+                }
+            }
         }
     }
 
@@ -845,11 +901,11 @@ mod tests {
 
     fn local_stream_pair(name: &str) -> (LocalStream, LocalStream, TestSocketPath) {
         let path = unique_test_path(name);
-        let _ = std::fs::remove_file(&path);
+        let cleanup = TestSocketPath(path.clone());
         let listener = crate::ipc::bind_local_listener(&path).unwrap();
         let client = crate::ipc::connect_local_stream(&path).unwrap();
         let server = listener.accept().unwrap();
-        (client, server, TestSocketPath(path))
+        (client, server, cleanup)
     }
 
     fn recv_server_event(receiver: &mut mpsc::Receiver<ServerEvent>, context: &str) -> ServerEvent {
@@ -890,6 +946,276 @@ mod tests {
         let mut bytes = Vec::new();
         protocol::write_message(&mut bytes, message).expect("frame server message");
         bytes
+    }
+
+    fn guarded_hello(version: u32, token: &str) -> ClientMessage {
+        ClientMessage::EmbeddedHello {
+            version,
+            cols: 44,
+            rows: 12,
+            cell_width_px: 8,
+            cell_height_px: 16,
+            requested_encoding: RenderEncoding::TerminalAnsi,
+            expected_incarnation: token.into(),
+        }
+    }
+
+    struct AdmissionWorker {
+        client: Option<LocalStream>,
+        handle: Option<std::thread::JoinHandle<io::Result<()>>>,
+        events: mpsc::Receiver<ServerEvent>,
+        _path: TestSocketPath,
+    }
+
+    impl AdmissionWorker {
+        fn new(owner: &str) -> Self {
+            let (client, server, path) = local_stream_pair("guarded-admission");
+            #[cfg(not(windows))]
+            client
+                .set_recv_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let (tx, events) = mpsc::channel(16);
+            let owner = owner.to_owned();
+            let handle = std::thread::spawn(move || {
+                handle_client_handshake(server, 42, &tx, &Arc::new(AtomicBool::new(false)), &owner)
+            });
+            Self {
+                client: Some(client),
+                handle: Some(handle),
+                events,
+                _path: path,
+            }
+        }
+
+        fn stream(&mut self) -> &mut LocalStream {
+            self.client.as_mut().unwrap()
+        }
+
+        fn finish(&mut self) {
+            drop(self.client.take());
+            if let Some(handle) = self.handle.take() {
+                let result = handle.join();
+                if !std::thread::panicking() {
+                    result
+                        .expect("admission worker join")
+                        .expect("admission worker result");
+                }
+            }
+        }
+    }
+
+    impl Drop for AdmissionWorker {
+        fn drop(&mut self) {
+            self.finish();
+        }
+    }
+
+    #[test]
+    fn guarded_admission_rejects_invalid_owner_and_version_without_any_event() {
+        for (version, token, owner, version_error) in [
+            (
+                PROTOCOL_VERSION,
+                "stale".to_owned(),
+                "owner".to_owned(),
+                false,
+            ),
+            (PROTOCOL_VERSION, "".to_owned(), "".to_owned(), false),
+            (
+                PROTOCOL_VERSION,
+                "owner\n".to_owned(),
+                "owner\n".to_owned(),
+                false,
+            ),
+            (
+                PROTOCOL_VERSION,
+                "owner\u{7f}".to_owned(),
+                "owner\u{7f}".to_owned(),
+                false,
+            ),
+            (
+                PROTOCOL_VERSION,
+                "owner\u{85}".to_owned(),
+                "owner\u{85}".to_owned(),
+                false,
+            ),
+            (PROTOCOL_VERSION, "x".repeat(257), "x".repeat(257), false),
+            (
+                PROTOCOL_VERSION,
+                " owner ".to_owned(),
+                "owner".to_owned(),
+                false,
+            ),
+            (
+                PROTOCOL_VERSION - 1,
+                "".to_owned(),
+                "owner".to_owned(),
+                true,
+            ),
+            (
+                PROTOCOL_VERSION + 1,
+                "owner".to_owned(),
+                "owner".to_owned(),
+                true,
+            ),
+        ] {
+            let mut worker = AdmissionWorker::new(&owner);
+            protocol::write_message(worker.stream(), &guarded_hello(version, &token)).unwrap();
+            let welcome: ServerMessage =
+                protocol::read_message(worker.stream(), MAX_FRAME_SIZE).unwrap();
+            match welcome {
+                ServerMessage::Welcome {
+                    error: Some(error), ..
+                } => {
+                    assert_eq!(error.contains("version"), version_error, "{error}");
+                }
+                other => panic!("expected rejection, got {other:?}"),
+            }
+            // The rejected socket closes, rather than accepting a subsequent legacy Hello.
+            assert!(
+                protocol::read_message::<_, ServerMessage>(worker.stream(), MAX_FRAME_SIZE)
+                    .is_err()
+            );
+            worker.finish();
+            assert!(matches!(
+                worker.events.try_recv(),
+                Err(mpsc::error::TryRecvError::Disconnected)
+            ));
+        }
+    }
+
+    #[test]
+    fn malformed_or_nonhello_admission_produces_zero_events() {
+        for bytes in [
+            vec![1, 0, 0, 0, 255],
+            vec![7, 0, 0, 0, 10, 18, 44, 12, 8, 16, 1], // Missing required token.
+            vec![1, 0, 0, 0, 4],                        // Detach is not a handshake.
+        ] {
+            let mut worker = AdmissionWorker::new("owner");
+            worker.stream().write_all(&bytes).unwrap();
+            let reply = protocol::read_message::<_, ServerMessage>(worker.stream(), MAX_FRAME_SIZE);
+            assert!(matches!(
+                reply,
+                Err(_) | Ok(ServerMessage::Welcome { error: Some(_), .. })
+            ));
+            worker.finish();
+            assert!(matches!(
+                worker.events.try_recv(),
+                Err(mpsc::error::TryRecvError::Disconnected)
+            ));
+        }
+    }
+
+    #[test]
+    fn guarded_admission_has_embedded_mode_server_keys_geometry_and_duplicate_hellos_disconnect() {
+        for duplicate in [
+            guarded_hello(PROTOCOL_VERSION, "different-owner"),
+            ClientMessage::Hello {
+                version: PROTOCOL_VERSION,
+                cols: 200,
+                rows: 50,
+                cell_width_px: 1,
+                cell_height_px: 2,
+                requested_encoding: RenderEncoding::SemanticFrame,
+                keybindings: ClientKeybindings::Local {
+                    keys_toml: "invalid [".into(),
+                },
+                launch_mode: ClientLaunchMode::App,
+            },
+        ] {
+            // Whitespace is legal opaque content, and a 256-byte token is accepted.
+            let owner = format!(" {} ", "x".repeat(254));
+            let mut worker = AdmissionWorker::new(&owner);
+            protocol::write_message(worker.stream(), &guarded_hello(PROTOCOL_VERSION, &owner))
+                .unwrap();
+            assert!(matches!(
+                protocol::read_message::<_, ServerMessage>(worker.stream(), MAX_FRAME_SIZE)
+                    .unwrap(),
+                ServerMessage::Welcome {
+                    error: None,
+                    encoding: RenderEncoding::TerminalAnsi,
+                    ..
+                }
+            ));
+            match recv_server_event(&mut worker.events, "guarded admission connected") {
+                ServerEvent::ClientConnected {
+                    client_id,
+                    cols,
+                    rows,
+                    cell_width_px,
+                    cell_height_px,
+                    render_encoding,
+                    keybindings,
+                    embedded_app,
+                    direct_attach_requested,
+                    writer,
+                } => {
+                    assert_eq!(client_id, 42);
+                    assert_eq!((cols, rows, cell_width_px, cell_height_px), (44, 12, 8, 16));
+                    assert_eq!(render_encoding, RenderEncoding::TerminalAnsi);
+                    assert!(embedded_app);
+                    assert!(!direct_attach_requested);
+                    assert!(keybindings.is_none());
+                    drop(writer);
+                }
+                other => panic!("expected connected, got {other:?}"),
+            }
+            protocol::write_message(worker.stream(), &duplicate).unwrap();
+            assert!(matches!(
+                recv_server_event(&mut worker.events, "duplicate hello disconnect"),
+                ServerEvent::ClientDisconnected { client_id: 42 }
+            ));
+            worker.finish();
+            assert!(worker.events.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn ordinary_admission_also_disconnects_on_either_duplicate_hello() {
+        for duplicate in [
+            guarded_hello(PROTOCOL_VERSION, "owner"),
+            ClientMessage::Hello {
+                version: PROTOCOL_VERSION,
+                cols: 80,
+                rows: 24,
+                cell_width_px: 0,
+                cell_height_px: 0,
+                requested_encoding: RenderEncoding::SemanticFrame,
+                keybindings: ClientKeybindings::Server,
+                launch_mode: ClientLaunchMode::App,
+            },
+        ] {
+            let mut worker = AdmissionWorker::new("owner");
+            let hello = ClientMessage::Hello {
+                version: PROTOCOL_VERSION,
+                cols: 80,
+                rows: 24,
+                cell_width_px: 0,
+                cell_height_px: 0,
+                requested_encoding: RenderEncoding::SemanticFrame,
+                keybindings: ClientKeybindings::Server,
+                launch_mode: ClientLaunchMode::App,
+            };
+            protocol::write_message(worker.stream(), &hello).unwrap();
+            assert!(matches!(
+                protocol::read_message::<_, ServerMessage>(worker.stream(), MAX_FRAME_SIZE)
+                    .unwrap(),
+                ServerMessage::Welcome { error: None, .. }
+            ));
+            assert!(matches!(
+                recv_server_event(&mut worker.events, "ordinary admission"),
+                ServerEvent::ClientConnected {
+                    embedded_app: false,
+                    ..
+                }
+            ));
+            protocol::write_message(worker.stream(), &duplicate).unwrap();
+            assert!(matches!(
+                recv_server_event(&mut worker.events, "ordinary duplicate hello"),
+                ServerEvent::ClientDisconnected { client_id: 42 }
+            ));
+            worker.finish();
+            assert!(worker.events.try_recv().is_err());
+        }
     }
 
     #[test]
@@ -1119,7 +1445,13 @@ new_tab = "ctrl+notakey"
         let should_quit = Arc::new(AtomicBool::new(false));
         let handshake_quit = should_quit.clone();
         let handle = std::thread::spawn(move || {
-            handle_client_handshake(server_stream, 42, &server_event_tx, &handshake_quit)
+            handle_client_handshake(
+                server_stream,
+                42,
+                &server_event_tx,
+                &handshake_quit,
+                "owner",
+            )
         });
 
         protocol::write_message(
@@ -1196,7 +1528,13 @@ new_tab = "ctrl+notakey"
         let should_quit = Arc::new(AtomicBool::new(false));
         let handshake_quit = should_quit.clone();
         let handle = std::thread::spawn(move || {
-            handle_client_handshake(server_stream, 42, &server_event_tx, &handshake_quit)
+            handle_client_handshake(
+                server_stream,
+                42,
+                &server_event_tx,
+                &handshake_quit,
+                "owner",
+            )
         });
         protocol::write_message(
             &mut client_stream,
@@ -1251,7 +1589,13 @@ new_tab = "ctrl+notakey"
         let should_quit = Arc::new(AtomicBool::new(false));
         let handshake_quit = should_quit.clone();
         let handle = std::thread::spawn(move || {
-            handle_client_handshake(server_stream, 42, &server_event_tx, &handshake_quit)
+            handle_client_handshake(
+                server_stream,
+                42,
+                &server_event_tx,
+                &handshake_quit,
+                "owner",
+            )
         });
 
         protocol::write_message(

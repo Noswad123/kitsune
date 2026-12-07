@@ -369,6 +369,7 @@ fn spawn_windows_client_accept_thread(
     listener: LocalListener,
     should_quit: Arc<AtomicBool>,
     server_event_tx: mpsc::Sender<ServerEvent>,
+    expected_owner: String,
 ) {
     std::thread::spawn(move || {
         let mut next_client_id = 1_u64;
@@ -395,12 +396,14 @@ fn spawn_windows_client_accept_thread(
 
             let should_quit = should_quit.clone();
             let server_event_tx = server_event_tx.clone();
+            let expected_owner = expected_owner.clone();
             std::thread::spawn(move || {
                 if let Err(err) = crate::server::client_transport::handle_client_handshake(
                     stream,
                     client_id,
                     &server_event_tx,
                     &should_quit,
+                    &expected_owner,
                 ) {
                     debug!(client_id, err = %err, "client handshake failed");
                 }
@@ -417,7 +420,7 @@ impl HeadlessServer {
     /// 2. Binds the client socket listener
     /// 3. Returns the server ready to run
     pub fn new(
-        app: app::App,
+        mut app: app::App,
         config_diagnostics: &[String],
         api_tx: Option<api::ApiRequestSender>,
         api_server: Option<api::ServerHandle>,
@@ -439,7 +442,14 @@ impl HeadlessServer {
         // Channel for server events from client threads.
         let (server_event_tx, server_event_rx) = mpsc::channel(64);
         #[cfg(windows)]
-        spawn_windows_client_accept_thread(listener, should_quit.clone(), server_event_tx.clone());
+        spawn_windows_client_accept_thread(
+            listener,
+            should_quit.clone(),
+            server_event_tx.clone(),
+            app.state.runtime_incarnation.clone(),
+        );
+
+        app.state.embedded_attachment_available = true;
 
         let server_keybindings = app_keybindings(&app);
         let (server_config_diagnostic, server_config_diagnostic_without_keybindings) =
@@ -1537,6 +1547,7 @@ impl HeadlessServer {
             &mut self.next_client_id,
             &self.should_quit,
             &self.server_event_tx,
+            &self.app.state.runtime_incarnation,
         )
     }
 
@@ -4014,6 +4025,9 @@ mod tests {
     use crate::app::AppState;
     use crate::protocol::CursorState;
 
+    #[cfg(unix)]
+    #[path = "embedded_admission.rs"]
+    mod embedded_admission_tests;
     #[path = "embedding.rs"]
     mod embedding_tests;
     #[cfg(unix)]
@@ -4332,7 +4346,7 @@ mod tests {
         test_headless_server_with_app(app)
     }
 
-    fn test_headless_server_with_app(app: crate::app::App) -> HeadlessServer {
+    fn test_headless_server_with_app(mut app: crate::app::App) -> HeadlessServer {
         let dir = std::env::temp_dir().join(format!(
             "hh-{}-{}",
             std::process::id(),
@@ -4355,7 +4369,13 @@ mod tests {
         #[cfg(windows)]
         let should_quit = Arc::new(AtomicBool::new(false));
         #[cfg(windows)]
-        spawn_windows_client_accept_thread(listener, should_quit.clone(), server_event_tx.clone());
+        spawn_windows_client_accept_thread(
+            listener,
+            should_quit.clone(),
+            server_event_tx.clone(),
+            app.state.runtime_incarnation.clone(),
+        );
+        app.state.embedded_attachment_available = true;
         let server_keybindings = app_keybindings(&app);
 
         HeadlessServer {
