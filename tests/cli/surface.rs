@@ -742,7 +742,7 @@ fn completion_command_prints_zsh_script_without_session_startup() {
 }
 
 #[test]
-fn root_help_hides_explicit_client_command() {
+fn root_help_only_advertises_embedded_client_entrypoint() {
     let output = Command::new(env!("CARGO_BIN_EXE_kitsune"))
         .arg("--help")
         .output()
@@ -750,9 +750,15 @@ fn root_help_hides_explicit_client_command() {
 
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        !stdout.contains("kitsune client"),
-        "root help should not advertise the internal client command: {stdout}"
+    let client_commands: Vec<_> = stdout
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with("kitsune client"))
+        .collect();
+    assert_eq!(
+        client_commands,
+        ["kitsune client --embedded        Attach without a sidebar, using server keybindings"],
+        "only the supported embedded entrypoint is public; bare client remains internal: {stdout}"
     );
 }
 

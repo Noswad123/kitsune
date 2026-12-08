@@ -172,6 +172,9 @@ pub(crate) fn encode_local_pane_graphics(
     cell_size: HostCellSize,
     cache: &mut HostGraphicsCache,
 ) -> Vec<u8> {
+    if app.managed_active() {
+        return cache.clear_bytes();
+    }
     let mode_ok = app.mode == Mode::Terminal;
     let cell_ok = cell_size.is_known();
     tracing::debug!(
@@ -1232,6 +1235,79 @@ mod tests {
         assert!(!redisplay.contains("a=t"));
         assert!(redisplay.contains("a=p"));
         assert_eq!(placements.len(), 1);
+    }
+
+    #[test]
+    fn managed_transition_deletes_cached_graphics_and_native_restoration_reuploads() {
+        use crate::app::managed_view::{ManagedAttachmentTarget, SelectedContent};
+        use crate::ui::sidebar::machines::RuntimeId;
+
+        let mut app = AppState::test_new();
+        app.workspaces = vec![crate::workspace::Workspace::test_new("graphics")];
+        app.active = Some(0);
+        app.mode = Mode::Terminal;
+        let pane_id = app.workspaces[0].tabs[0].root_pane;
+        app.view.pane_infos = vec![PaneInfo {
+            id: pane_id,
+            rect: Rect::new(0, 0, 20, 10),
+            inner_rect: Rect::new(0, 0, 20, 10),
+            scrollbar_rect: None,
+            borders: ratatui::widgets::Borders::NONE,
+            is_focused: true,
+        }];
+        app.pane_graphics_layers.insert(
+            pane_id,
+            crate::app::state::PaneGraphicsLayer::new(
+                crate::api::schema::PaneGraphicsFormat::Rgba,
+                1,
+                1,
+                vec![255; 4],
+                Default::default(),
+            ),
+        );
+        let runtimes = TerminalRuntimeRegistry::default();
+        let cell_size = HostCellSize {
+            width_px: 10,
+            height_px: 20,
+        };
+        let mut cache = HostGraphicsCache::default();
+        let encode = |app: &AppState, cache: &mut HostGraphicsCache| {
+            encode_local_pane_graphics(app, &runtimes, app.view.tab_surface(), cell_size, cache)
+        };
+        let initial = encode(&app, &mut cache);
+        assert!(String::from_utf8_lossy(&initial).contains("a=t"));
+        assert!(String::from_utf8_lossy(&initial).contains("a=p"));
+        assert!(encode(&app, &mut cache).is_empty());
+        let host_id = *cache.images.keys().next().unwrap();
+
+        app.managed_view.presentation.content = SelectedContent::Managed(ManagedAttachmentTarget {
+            target: crate::api::schema::AttachmentTarget {
+                attachment_id: "remote".into(),
+                generation: 1,
+            },
+            runtime: RuntimeId::Remote {
+                endpoint: "fixture".into(),
+                session: "default".into(),
+                incarnation: "owner".into(),
+            },
+        });
+        let deleted = encode(&app, &mut cache);
+        assert_eq!(
+            deleted,
+            format!("\x1b_Ga=d,d=I,i={host_id},q=2;\x1b\\").as_bytes()
+        );
+        assert!(cache.is_empty());
+        assert!(cache.sources.is_empty());
+        assert!(cache.view.is_none());
+        assert!(encode(&app, &mut cache).is_empty());
+
+        app.managed_view.presentation.content = SelectedContent::Native;
+        let restored = encode(&app, &mut cache);
+        assert_eq!(restored, initial);
+        assert_eq!(cache.images.len(), 1);
+        assert_eq!(cache.placements.len(), 1);
+        assert_eq!(cache.sources.len(), 1);
+        assert!(encode(&app, &mut cache).is_empty());
     }
 
     #[test]

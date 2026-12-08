@@ -26,6 +26,7 @@ pub(crate) struct Section {
 }
 
 impl SectionLayout {
+    #[cfg(test)]
     pub fn body(&self, id: &SectionId) -> Rect {
         self.sections
             .iter()
@@ -40,16 +41,16 @@ pub(crate) fn identities(sources: &[String]) -> Vec<SectionId> {
         .collect()
 }
 
-/// Tokens in native-Spaces + configured-source order. IDs are validated ASCII
-/// and at most eight peers are configured. Reserve names before config order so
-/// a literal `Coven`/`spaces` or earlier `co*` peer cannot impersonate either.
+/// Tokens in Local + configured-source order. IDs are validated ASCII and at
+/// most eight peers are configured. Reserve names before config order so a
+/// `local`/`Coven` peer cannot impersonate either; keep the old Spaces reservation.
 /// The caller adds the collapse caret only when at least two cells are available.
 pub(crate) fn compact_labels(sources: &[String], width: u16) -> Vec<String> {
-    let mut used = HashSet::from(["sp".to_owned(), "co".to_owned()]);
+    let mut used = HashSet::from(["lo".to_owned(), "sp".to_owned(), "co".to_owned()]);
     let native = match width {
         0 => "",
-        1 | 2 => "S",
-        _ => "Sp",
+        1 | 2 => "L",
+        _ => "Lo",
     };
     std::iter::once(native.to_owned())
         .chain(sources.iter().enumerate().map(|(index, id)| {
@@ -94,7 +95,9 @@ pub(crate) fn compute(
     if height == 0 || ids.is_empty() {
         return result;
     }
-    let cost = |id: &SectionId| 1 + usize::from(!collapsed.contains(id));
+    // Spaces is the native machine-list allocation, not Local's fold state.
+    let expanded = |id: &SectionId| *id == SectionId::Spaces || !collapsed.contains(id);
+    let cost = |id: &SectionId| 1 + usize::from(expanded(id));
     let total: usize = ids.iter().map(cost).sum();
     let start = if total <= height {
         0
@@ -111,14 +114,14 @@ pub(crate) fn compute(
         end += 1;
     }
     let visible = &ids[start..end];
-    let expanded = visible.iter().filter(|id| !collapsed.contains(id)).count();
+    let expanded_count = visible.iter().filter(|id| expanded(id)).count();
     let budget = height.saturating_sub(visible.len());
-    let quotient = budget.checked_div(expanded).unwrap_or(0);
-    let remainder = budget.checked_rem(expanded).unwrap_or(0);
+    let quotient = budget.checked_div(expanded_count).unwrap_or(0);
+    let remainder = budget.checked_rem(expanded_count).unwrap_or(0);
     let mut y = area.y + 1;
     let mut index = 0;
     for id in visible {
-        let body_height = if collapsed.contains(id) {
+        let body_height = if !expanded(id) {
             0
         } else {
             let h = quotient + usize::from(index < remainder);
@@ -172,7 +175,9 @@ mod tests {
                                 assert_eq!(section.body.y, section.header.bottom());
                                 assert!(section.body.bottom() < area.bottom());
                                 bottom = section.body.bottom();
-                                if !collapsed.contains(&section.id) {
+                                if section.id == SectionId::Spaces
+                                    || !collapsed.contains(&section.id)
+                                {
                                     heights.push(section.body.height);
                                 } else {
                                     assert_eq!(section.body.height, 0);
@@ -188,7 +193,11 @@ mod tests {
                             if width > 1
                                 && ids
                                     .iter()
-                                    .map(|id| 1 + usize::from(!collapsed.contains(id)))
+                                    .map(|id| {
+                                        1 + usize::from(
+                                            *id == SectionId::Spaces || !collapsed.contains(id),
+                                        )
+                                    })
                                     .sum::<usize>()
                                     <= usize::from(height.saturating_sub(2))
                             {
@@ -227,12 +236,12 @@ mod tests {
         .map(String::from);
         assert_eq!(
             compact_labels(&sources, 3),
-            ["Sp", "#1", "#2", "bu", "#4", "#5", "#6", "Co", "#8"]
+            ["Lo", "#1", "#2", "bu", "#4", "#5", "#6", "Co", "#8"]
         );
         for width in [1, 2] {
             assert_eq!(
                 compact_labels(&sources, width),
-                ["S", "1", "2", "3", "4", "5", "6", "C", "8"]
+                ["L", "1", "2", "3", "4", "5", "6", "C", "8"]
             );
         }
         assert!(compact_labels(&sources, 0).iter().all(String::is_empty));
@@ -254,6 +263,15 @@ mod tests {
                     if width == 3 { "Co" } else { "C" }
                 );
             }
+        }
+    }
+
+    #[test]
+    fn compact_local_identity_is_reserved_before_peer_prefixes() {
+        let sources = ["local", "LOCAL", "lobby", "coven"].map(String::from);
+        assert_eq!(compact_labels(&sources, 3), ["Lo", "#1", "#2", "#3", "Co"]);
+        for width in [1, 2] {
+            assert_eq!(compact_labels(&sources, width), ["L", "1", "2", "3", "C"]);
         }
     }
 }

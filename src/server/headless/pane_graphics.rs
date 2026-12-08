@@ -65,6 +65,24 @@ impl HeadlessServer {
     }
 
     pub(super) fn render_retained_graphics_update_and_stream(&mut self) -> RetainedGraphicsOutcome {
+        if self.app.state.managed_active()
+            || self
+                .app
+                .state
+                .managed_view
+                .presentation
+                .connect_dialog
+                .is_some()
+            || self.clients.values().any(|client| {
+                !client.embedded_app
+                    && matches!(
+                        client.presentation.content,
+                        crate::app::managed_view::SelectedContent::Managed(_)
+                    )
+            })
+        {
+            return RetainedGraphicsOutcome::Fallback;
+        }
         crate::render_prof::event("retained_graphics.attempt");
         if self.app.full_redraw_pending {
             crate::render_prof::event("retained_graphics_fallback.full_redraw_pending");
@@ -73,9 +91,17 @@ impl HeadlessServer {
 
         let render_targets = render_targets(&self.clients, self.foreground_client_id);
         let mut app_view_size = None;
-        for (_, terminal_size, _, _, mode) in &render_targets {
+        for (client_id, terminal_size, _, _, mode) in &render_targets {
             if !matches!(mode, ClientConnectionMode::App) {
                 continue;
+            }
+            if self
+                .clients
+                .get(client_id)
+                .is_none_or(|client| client.embedded_app != self.app.state.embedded_app)
+            {
+                crate::render_prof::event("retained_graphics_fallback.mixed_app_profile");
+                return RetainedGraphicsOutcome::Fallback;
             }
             if app_view_size.is_some_and(|size| size != *terminal_size) {
                 crate::render_prof::event("retained_graphics_fallback.mixed_app_geometry");

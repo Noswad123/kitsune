@@ -831,6 +831,7 @@ pub struct ViewState {
     pub layout: ViewLayout,
     pub sidebar_rect: Rect,
     pub workspace_card_areas: Vec<WorkspaceCardArea>,
+    pub(crate) machine_geometry: crate::ui::sidebar::machines::MachineGeometry,
     pub tab_bar_rect: Rect,
     pub tab_hit_areas: Vec<Rect>,
     pub tab_scroll_left_hit_area: Rect,
@@ -1246,7 +1247,7 @@ pub(crate) struct DragState {
 }
 
 pub(crate) struct WorkspacePressState {
-    pub ws_idx: usize,
+    pub workspace_id: String,
     pub start_col: u16,
     pub start_row: u16,
 }
@@ -1446,6 +1447,11 @@ pub(crate) struct PaneFocusTarget {
 /// All application state — pure data, no channels or async runtime.
 /// Testable without PTYs or a tokio runtime.
 pub struct AppState {
+    /// Fresh owner identity, never exported to persistence or handoff snapshots.
+    pub(crate) runtime_incarnation: String,
+    /// Nonpersistent capability enabled only by a bound headless client transport.
+    pub(crate) embedded_attachment_available: bool,
+    pub(crate) runtime_session: String,
     /// Frozen startup ownership policy, independent of external runtime health.
     pub(crate) external_agent_management: bool,
     pub(crate) annotations: crate::annotations::AnnotationState,
@@ -1503,6 +1509,9 @@ pub struct AppState {
     pub navigate_help_visible: bool,
     pub copy_mode: Option<CopyModeState>,
     pub workspace_scroll: usize,
+    pub(crate) machine_inventories: Vec<crate::ui::sidebar::machines::MachineInventory>,
+    pub(crate) managed_view: super::managed_view::ManagedView,
+    pub(crate) machine_presentation: crate::ui::sidebar::machines::MachinePresentation,
     pub agent_panel_scroll: usize,
     pub(crate) integration_views: crate::integration_views::IntegrationViewsState,
     pub(crate) integration_animations: bool,
@@ -1543,6 +1552,8 @@ pub struct AppState {
     pub mobile_width_threshold: u16,
     pub sidebar_width_source: SidebarWidthSource,
     pub sidebar_width_auto: bool,
+    /// Transient presentation profile of the client currently being projected.
+    pub embedded_app: bool,
     pub sidebar_collapsed: bool,
     pub sidebar_collapsed_mode: crate::config::SidebarCollapsedModeConfig,
     pub agent_panel_sort: AgentPanelSort,
@@ -1803,6 +1814,9 @@ impl AppState {
     /// Create an AppState for testing — no channels, no PTYs.
     pub fn test_new() -> Self {
         Self {
+            runtime_incarnation: uuid::Uuid::new_v4().to_string(),
+            embedded_attachment_available: false,
+            runtime_session: crate::session::DEFAULT_SESSION_NAME.into(),
             external_agent_management: false,
             terminals: std::collections::HashMap::new(),
             annotations: crate::annotations::AnnotationState::default(),
@@ -1850,6 +1864,9 @@ impl AppState {
             navigate_help_visible: false,
             copy_mode: None,
             workspace_scroll: 0,
+            machine_inventories: Vec::new(),
+            managed_view: Default::default(),
+            machine_presentation: Default::default(),
             agent_panel_scroll: 0,
             integration_views: Default::default(),
             integration_animations: true,
@@ -1868,6 +1885,7 @@ impl AppState {
                 layout: ViewLayout::Desktop,
                 sidebar_rect: Rect::default(),
                 workspace_card_areas: Vec::new(),
+                machine_geometry: Default::default(),
                 tab_bar_rect: Rect::default(),
                 tab_hit_areas: Vec::new(),
                 tab_scroll_left_hit_area: Rect::default(),
@@ -1900,6 +1918,7 @@ impl AppState {
             mobile_width_threshold: crate::config::DEFAULT_MOBILE_WIDTH_THRESHOLD,
             sidebar_width_source: SidebarWidthSource::ConfigDefault,
             sidebar_width_auto: false,
+            embedded_app: false,
             sidebar_collapsed: false,
             sidebar_collapsed_mode: crate::config::SidebarCollapsedModeConfig::Compact,
             agent_panel_sort: AgentPanelSort::Spaces,
@@ -2236,7 +2255,10 @@ impl AppState {
             }
         }
         if let Some(press) = &self.workspace_press {
-            assert_workspace_index(press.ws_idx, "workspace press");
+            assert!(
+                self.workspaces.iter().any(|ws| ws.id == press.workspace_id),
+                "workspace press must refer to an exact live identity"
+            );
         }
         if let Some(press) = &self.tab_press {
             assert_tab_index(press.ws_idx, press.tab_idx, "tab press");

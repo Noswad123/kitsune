@@ -182,6 +182,11 @@ const DEFAULT_CONFIG: &str = r##"# kitsune configuration
 # rename_workspace = "prefix+shift+w"
 # close_workspace = "prefix+shift+d"
 # session_recall = "prefix+shift+s"
+# connect_machine = "prefix+shift+c"
+# Managed content only: one direct modified chord, no timeout. Esc leaves outer
+# controls; pressing the chord again sends that press literally and leaves.
+# ctrl+_ is a legacy alias of ctrl+/ only for this managed reservation.
+# outer_control = "ctrl+/"
 # previous_workspace = "" # optional, unset by default
 # next_workspace = ""     # optional, unset by default
 # previous_agent = ""     # optional, unset by default
@@ -464,9 +469,82 @@ fn validate_monolithic_integrations(config: &config::Config) -> io::Result<()> {
     Ok(())
 }
 
+fn validate_embedded_destination(
+    parent_socket: Option<&std::path::Path>,
+    target_socket: &std::path::Path,
+) -> io::Result<()> {
+    let Some(parent_socket) = parent_socket else {
+        return Ok(());
+    };
+    let same_socket = parent_socket == target_socket
+        || matches!(
+            (parent_socket.canonicalize(), target_socket.canonicalize()),
+            (Ok(parent), Ok(target)) if parent == target
+        );
+    if same_socket {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot embed the containing Kitsune session into itself; select a different session",
+        ));
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let cli_name = crate::product::cli_name();
     let raw_args: Vec<String> = std::env::args().collect();
+    match cli::maybe_run_remote(&raw_args)? {
+        cli::CommandOutcome::Handled(code) => std::process::exit(code),
+        cli::CommandOutcome::NotCli => {}
+    }
+    // Resolve the parent before --session changes routing. An explicit embedded
+    // attachment may nest, but must not recursively display its own runtime.
+    let parent_client_socket = (std::env::var(crate::product::RUNTIME_ENV_VAR)
+        .ok()
+        .as_deref()
+        == Some(crate::product::RUNTIME_ENV_VALUE))
+    .then(server::socket_paths::client_socket_path);
+    // Validate hidden client options before global session extraction can mistake
+    // a malformed fence value for a routing flag. Equals-form values stay opaque.
+    let mut index = 1;
+    while index < raw_args.len() {
+        if raw_args[index] == "--session" {
+            index += 2;
+        } else if raw_args[index].starts_with("--session=") {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    if raw_args.get(index).map(String::as_str) == Some("client") {
+        let mut client_args = Vec::new();
+        index += 1;
+        while index < raw_args.len() {
+            let arg = &raw_args[index];
+            if arg == "--session" {
+                index += 2;
+                continue;
+            }
+            if arg.starts_with("--session=") {
+                index += 1;
+                continue;
+            }
+            client_args.push(arg.clone());
+            index += 1;
+            if arg == "--expected-incarnation" {
+                if let Some(value) = raw_args.get(index) {
+                    client_args.push(value.clone());
+                    index += 1;
+                }
+            }
+        }
+        if !matches!(client_args.as_slice(), [arg] if matches!(arg.as_str(), "--help" | "-h")) {
+            if let Err(err) = client::parse_launch_options(&client_args) {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        }
+    }
     let args = match session::configure_from_args(&raw_args) {
         Ok(args) => args,
         Err(err) => {
@@ -475,6 +553,20 @@ fn main() -> io::Result<()> {
             std::process::exit(2);
         }
     };
+    if args.get(1).map(String::as_str) == Some("client-bridge") {
+        let options = match client::bridge::parse_options(&args[2..]) {
+            Ok(options) => options,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        };
+        validate_embedded_destination(
+            parent_client_socket.as_deref(),
+            &server::socket_paths::client_socket_path(),
+        )?;
+        return client::bridge::run(options);
+    }
     let (args, remote_launch) = match remote::extract_remote_args(&args) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -516,6 +608,26 @@ fn main() -> io::Result<()> {
 
     // Hidden client mode: connect to an existing server's client socket.
     if args.get(1).map(|s| s.as_str()) == Some("client") {
+        if matches!(args.get(2).map(String::as_str), Some("--help" | "-h")) && args.len() == 3 {
+            println!("Usage: {cli_name} [--session <name>] client [--embedded [--expected-incarnation TOKEN]]");
+            println!("Attach to an existing server; --embedded omits the sidebar and uses server keybindings.");
+            println!("--expected-incarnation fences embedded admission to the selected owner; use =TOKEN for leading-dash tokens.");
+            return Ok(());
+        }
+        let launch = match client::parse_launch_options(&args[2..]) {
+            Ok(options) => options,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        };
+        if launch.mode == protocol::ClientLaunchMode::EmbeddedApp {
+            validate_embedded_destination(
+                parent_client_socket.as_deref(),
+                &server::socket_paths::client_socket_path(),
+            )?;
+            return client::run_embedded_client(launch.expected_incarnation);
+        }
         let loaded_config = config::Config::load();
         exit_if_nested_disabled(&loaded_config.config);
         return client::run_client();
@@ -532,6 +644,11 @@ fn main() -> io::Result<()> {
         println!("       {cli_name} server stop");
         println!("       {cli_name} server reload-config");
         println!("       {cli_name} api <subcommand> ...");
+        println!("       {cli_name} attachment <subcommand> ...");
+        println!(
+            "       {cli_name} remote describe <target> --session <name> [--binary <program>]"
+        );
+        println!("       {cli_name} remote focus-workspace <target> <workspace_id> --session <name> --expected-incarnation <token> [--binary <program>]");
         println!("       {cli_name} completion <shell>");
         println!("       {cli_name} config <subcommand> ...");
         println!("       {cli_name} workspace <subcommand> ...");
@@ -587,6 +704,10 @@ fn main() -> io::Result<()> {
             ),
             ("session <subcommand>", "Manage named persistent sessions"),
             (
+                "attachment <subcommand>",
+                "Manage remote attachments through the local server (JSON)",
+            ),
+            (
                 "integration <subcommand>",
                 "Manage built-in agent integrations",
             ),
@@ -603,6 +724,10 @@ fn main() -> io::Result<()> {
         println!(
             "  {:<32} Run as headless server",
             format!("{cli_name} server")
+        );
+        println!(
+            "  {:<32} Attach without a sidebar, using server keybindings",
+            format!("{cli_name} client --embedded")
         );
         println!();
         println!("Options:");
@@ -658,6 +783,8 @@ fn main() -> io::Result<()> {
             && ![
                 "server",
                 "client",
+                "client-bridge",
+                "attachment",
                 "remote-client-bridge",
                 "status",
                 "config",
@@ -819,6 +946,20 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_destination_rejects_self_attachment_but_allows_other_sessions() {
+        let parent = std::path::Path::new("/not-created/parent-client.sock");
+        let other = std::path::Path::new("/not-created/other-client.sock");
+        assert_eq!(
+            validate_embedded_destination(Some(parent), parent)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(validate_embedded_destination(Some(parent), other).is_ok());
+        assert!(validate_embedded_destination(None, parent).is_ok());
+    }
 
     #[test]
     fn monolithic_integrations_allow_default_and_presentation_only_sources() {

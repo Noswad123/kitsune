@@ -337,12 +337,35 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol.as_str())
             .collect::<String>();
-        assert!(text.contains("▾ Spaces"));
+        assert!(text.contains("▾ Local"));
         assert!(!text.contains("Integrations"));
         assert!(!text.contains("Agents"));
+        let header = app
+            .view
+            .machine_geometry
+            .rows
+            .iter()
+            .find(|row| {
+                matches!(
+                    row.row.kind,
+                    super::super::sidebar::machines::RowKind::Header { .. }
+                )
+            })
+            .unwrap();
+        assert_eq!(header.rect, Rect::new(0, 1, 25, 1));
+        assert_eq!(app.view.workspace_card_areas[0].rect.y, 2);
+        let buffer = frame.to_ratatui_buffer().unwrap();
+        let heading = (header.rect.x..header.rect.right())
+            .map(|x| buffer[(x, header.rect.y)].symbol())
+            .collect::<String>();
+        assert!(heading.starts_with("▾ Local *"), "{heading:?}");
+        assert_eq!(
+            buffer[(header.rect.x, header.rect.y)].fg,
+            app.palette.accent
+        );
         assert_eq!(
             frame_digest(&frame),
-            "ce1d38a541053e1fced635c88caf2a32323c04dbc262541f436fe1a3550234ba"
+            "ef6b2cecdbe9d0a71dea1c4351c9c4e1be5f00b64a35cad40a6a7b7082cb95b2"
         );
     }
 
@@ -357,9 +380,43 @@ mod tests {
         assert_eq!(app.view.mobile_header_rect, Rect::new(0, 0, 44, 2));
         assert_eq!(app.view.terminal_area, Rect::new(0, 2, 44, 18));
         assert_eq!(frame.cursor, None);
+        let rows = frame
+            .cells
+            .chunks(44)
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        // The switcher keeps create/tabs/menu accessible around the common
+        // machine stream: create precedes Local, then its workspace and tabs.
+        assert!(rows[3].contains("+ new workspace"));
+        assert!(rows[4].contains("▾ Local *"));
+        assert!(rows[5].contains("characterization"));
+        assert!(rows[7].contains("tabs"));
+        assert!(rows[8].contains("+ new tab"));
+        assert!(rows[11].contains("menu"));
+        assert!(!rows.iter().any(|row| row.contains("spaces")));
+        assert_eq!(rows[15].trim(), "connect machine");
+        assert_eq!(rows[16].trim(), "detach");
+
+        // Reverse only the new menu row, preserving the old whole-frame characterization.
+        // This verifies the exact delta instead of accepting an opaque replacement hash.
+        let mut legacy = frame.clone();
+        legacy.cells[15 * 44..16 * 44].clone_from_slice(&frame.cells[16 * 44..17 * 44]);
+        legacy.cells[16 * 44..17 * 44].clone_from_slice(&frame.cells[17 * 44..18 * 44]);
+        let mut connect = frame.cells[14 * 44..15 * 44].to_vec();
+        for (cell, symbol) in connect
+            .iter_mut()
+            .zip(format!("   {:<41}", "connect machine").chars())
+        {
+            cell.symbol = symbol.to_string();
+        }
+        assert_eq!(&frame.cells[15 * 44..16 * 44], connect.as_slice());
         assert_eq!(
-            frame_digest(&frame),
-            "295608a66067f1e1f066c0adb3cf427e8a2d68bba8f68949fb72d464dcd8baab"
+            frame_digest(&legacy),
+            "5918c1ee1088c3ea9ccd0c4f767d93cfb154510a81aa95ee04dd6d3ad0e01cc4"
         );
     }
 }

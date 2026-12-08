@@ -2663,6 +2663,54 @@ fn ghostty_cell_style(
     style.add_modifier(modifiers)
 }
 
+/// Generic VT conversion shared with managed surfaces; no pane identity or host effects.
+pub(crate) fn generic_vt_snapshot(
+    terminal: &crate::ghostty::Terminal,
+) -> Result<(ratatui::buffer::Buffer, Option<TerminalCursorState>), crate::ghostty::Error> {
+    let mut state = crate::ghostty::RenderState::new()?;
+    state.update(terminal)?;
+    let area = Rect::new(0, 0, state.cols()?, state.rows()?);
+    let mut buffer = ratatui::buffer::Buffer::empty(area);
+    let colors = state.colors()?;
+    let mut iterator = crate::ghostty::RowIterator::new()?;
+    let mut row_cells = crate::ghostty::RowCells::new()?;
+    let mut rows = state.populate_row_iterator(&mut iterator)?;
+    let mut bytes = Vec::new();
+    let mut symbol = String::new();
+    let mut y = 0;
+    while y < area.height && rows.next() {
+        let mut cells = rows.populate_cells(&mut row_cells)?;
+        let mut x = 0;
+        while x < area.width && cells.next() {
+            let basic = cells.basic_data()?;
+            let style = ghostty_cell_style(
+                &cells,
+                &basic,
+                None,
+                None,
+                Some(ghostty_color(colors.foreground)),
+                Some(ghostty_color(colors.background)),
+            );
+            let text = ghostty_buffer_symbol_into(&cells, basic.wide, &mut bytes, &mut symbol)?;
+            buffer[(x, y)].set_symbol(text).set_style(style);
+            x += 1;
+        }
+        y += 1;
+    }
+    let cursor = if state.cursor_visible()? {
+        let shape = decscusr_cursor_shape(state.cursor_visual_style()?, state.cursor_blinking()?);
+        state.cursor_viewport()?.map(|cursor| TerminalCursorState {
+            x: cursor.x,
+            y: cursor.y,
+            visible: true,
+            shape,
+        })
+    } else {
+        None
+    };
+    Ok((buffer, cursor))
+}
+
 #[derive(Debug)]
 enum OrderedPtyResponseEvent {
     DefaultColor(DefaultColorTrackedEvent),

@@ -74,6 +74,182 @@ controls/read facades retire globally; four legacy pane hooks retain the old
 external error precedence only in external mode. Offline compatibility alone uses
 `kitsune agent explain --file <capture-path> --agent <kind> --json`.
 
+## Managed remote attachments
+
+An already-running local Kitsune server can own remote presentation connections
+through `attachment open/list/inspect/read/write/resize/close`. For example:
+
+```sh
+kitsune --session <local-session> attachment open <target> \
+  --remote-session <remote-session> --expected-incarnation <owner> --cols 100 --rows 30
+```
+
+Get the owner from remote discovery first. Open is asynchronous; inspect returns
+its state and read returns bounded revisioned base64 ANSI frames, not host-terminal
+output. Writes acknowledge local queue acceptance only. Close stops presentation
+transport rather than remote workloads. No local pane or workspace is fabricated.
+
+The framed bridge reports checked admission explicitly. The server manager
+rejects self-owner aliases and stale owners, enforces bounds, and handles cleanup.
+The machine-sidebar/VT presentation and outer-control input boundary are separate
+from this API and are not rendered by it yet.
+
+See [Managed remote attachments](../../ATTACHMENTS.md) for the commands, state,
+replay, limits, and trust contracts.
+
+## Bounded SSH runtime control
+
+The one-shot control commands use an explicit remote session, not the session
+inherited from the containing terminal:
+
+```sh
+kitsune remote describe <target> --session <name>
+kitsune remote focus-workspace <target> <workspace-id> --session <name> --expected-incarnation <token>
+```
+
+`describe` reads runtime metadata. `focus-workspace` changes that remote session's
+shared focus using the exact ID/incarnation returned by discovery. Optional
+`--binary <program>` selects one remote executable (default `kitsune`); it is not
+a shell fragment, does not expand `~`, and cannot contain an env assignment (`=`).
+Put `--session` on the remote operation, not before `remote`.
+
+These commands use the remote installation's public CLI. They require
+runtime-control contract version 1; outer and remote build/protocol numbers need
+not be equal. The remote CLI retains its own local server protocol guard. The
+minimum shipping release for the complete machine-spaces feature is not assigned
+yet. Existing `--remote` attachment behavior is separate and unchanged.
+
+Control currently requires Linux/macOS locally and a POSIX-compatible remote
+command shell with `env -u`. Windows returns unsupported. Authentication is
+noninteractive key/agent-only, with strict existing host-key trust; no enrollment,
+config generation, known-host update, server start, stop, upgrade, or retry is
+performed. SSH user configuration, including ProxyJump/ProxyCommand, remains
+trusted connection policy, not a sandbox. Forwarding, LocalCommand, shared control
+sockets, host-IP recording, and automatic host-key updates are disabled for control.
+
+Each operation has a 10-second execution budget, 1 MiB stdout and 64 KiB stderr
+limits, bounded inventory structure, and Ctrl-C cancellation. Replies must be one
+valid, matching JSON envelope on the expected stream with the expected exit code.
+Unexpected warnings/noise fail closed rather than being extracted around. A
+fully validated API rejection remains definitive even if cancellation arrives
+afterward. Other post-spawn focus failures report `remote_outcome_unknown`;
+refresh discovery instead of automatically replaying the mutation.
+
+Owned local process-group cleanup and reaping follow execution. Cancellation does
+not prove that an already delivered remote mutation was cancelled. This is not a
+universal bound on OS reaping or cleanup of deliberately daemonized descendants,
+remote execution, or unhandled termination signals.
+
+This slice provides discovery/control only. It does not add a remote attachment
+command, populate the machine sidebar from live inventories, or embed remote
+terminal content yet. Actual SSH host qualification remains outstanding.
+
+## Runtime discovery and checked workspace focus
+
+Describe a deliberately selected, already running session:
+
+```sh
+kitsune --session <name> api describe
+```
+
+The JSON response includes `runtime_control.version = 1`, an opaque runtime
+`incarnation`, the captured session name (`default` for the default session),
+actual build/protocol versions, the focused workspace ID, and a neutral workspace
+inventory. The incarnation is stable for that running owner and changes after
+restart or handoff; it is not persisted with workspaces.
+
+When a guarded client transport is bound, the same snapshot also advertises
+`embedded_attachment: {"version":1}`. This is separate from runtime-control v1
+and the older `embedded_app` capability: it promises expected-owner admission
+before successful Welcome or client registration. Missing or unsupported
+attachment descriptors are not permission to downgrade a guarded attachment.
+Ordinary runtime discovery/control can still work without that descriptor.
+
+To change that session's shared workspace focus, use an exact workspace ID and
+incarnation returned by discovery:
+
+```sh
+kitsune --session <name> api focus-workspace <workspace-id> --expected-incarnation <token>
+```
+
+The second command is a mutation and follows normal shared workspace-focus/seen
+behavior. The server checks the incarnation and exact ID atomically; it does not
+interpret positional aliases or retry against a replacement runtime. Refresh
+discovery after `runtime_incarnation_mismatch`; a deleted ID returns
+`workspace_not_found`, and an invalid duplicate ID returns `workspace_id_ambiguous`.
+Both commands emit normal JSON envelopes and keep the local CLI/server protocol
+guard. They never start or replace a server.
+
+These request handlers do not bootstrap workspaces. Existing interactive-loop
+default-workspace housekeeping is unchanged; discovery is not a freeze of an
+already attached session's ordinary lifecycle. Runtime-control version 1 does not
+imply embedded presentation support: `capabilities.embedded_app` remains separate.
+This is a local control prerequisite, not an SSH adapter or a deadline-bounded
+remote connection manager.
+
+## Machine sidebar foundation
+
+The native workspace section is labeled **Local**. Its heading folds the entire
+Local workspace list, including the active row, without switching workspaces or
+stopping terminals. Explicit workspace keyboard navigation reveals its Local
+destination; rendering alone never unfolds it. Worktree grouping remains inside
+the machine section, and the mobile switcher follows the same machine-fold policy.
+
+Rows use runtime-qualified identities and shared geometry for rendering and input.
+Clicks and drops revalidate the identities from the last successfully displayed
+frame instead of interpreting old coordinates against a changed inventory.
+
+Normal use currently populates only Local. Multiple remote machine inventories
+are exercised by synthetic presentation tests; live SSH discovery, connection
+management, remote workspace activation, and the outer-control chord are not
+implemented by this foundation.
+
+## Server Capabilities
+
+The `ping` result advertises `capabilities.embedded_app`; the same boolean is
+projected by `kitsune status server --json` and under `server.capabilities` in
+`kitsune status --json`. Only the headless server advertises it as `true`.
+Missing `embedded_app` means `false`; a missing capabilities object does not
+establish support. The monolithic runtime does not advertise support.
+
+This capability is a prerequisite for explicit embedded-app clients, not a
+full multi-machine composition contract. Participating Kitsune binaries must
+support the embedded-app mode; there is no legacy launch fallback. Focus remains
+shared within the session, not isolated per embedded client. See the
+[bundled API schema](api/kitsune-api.schema.json) for the machine-readable field.
+
+To attach to a deliberately selected, already running session without its sidebar:
+
+```sh
+kitsune --session <name> client --embedded
+```
+
+The embedded client keeps the server's tabs, panes, prefix, and keybindings.
+Ordinary clients attached to the same session retain their sidebars; workspace
+selection is shared. This command does not start, upgrade, or replace a server.
+Explicit embedded attachment may nest into a different session, but attachment
+to the containing session itself is rejected. Ordinary nested launches retain
+their existing guard. This is the remote-side prerequisite only: grouped machine
+navigation and an outer-control keybinding are not implemented yet.
+
+For an attachment derived from discovery, require the exact runtime owner:
+
+```sh
+kitsune --session <name> client --embedded --expected-incarnation <token>
+```
+
+Use the incarnation from `api describe`. A stale or malformed fence is rejected
+before client registration, foreground changes, or default-shell bootstrap; it
+never retries unfenced. A matching owner follows normal embedded attachment,
+including the usual configured default shell for an empty session. The token is
+opaque, nonempty, at most 256 bytes, and cannot contain control characters. Use
+`--expected-incarnation=<token>` if it begins with a dash. A fence is valid only
+with `--embedded`; existing explicit unfenced embedding remains available.
+
+Incarnation is an ownership/freshness fence, not authentication. Existing socket
+permissions still apply. This local entry point does not establish SSH-PTY
+ownership, self-SSH safety, or machine-sidebar composition by itself.
+
 ## Terminal Navigation
 
 The generic session navigator remains at `prefix+g` with manual pane labels and

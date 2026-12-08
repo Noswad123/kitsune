@@ -1,3 +1,7 @@
+pub(crate) mod attachment_protocol;
+pub(crate) mod attachments;
+pub(crate) mod control;
+
 #[cfg(unix)]
 mod unix;
 

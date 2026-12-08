@@ -27,9 +27,15 @@ impl AppState {
         col: u16,
         row: u16,
     ) -> Option<ScrollbarClickTarget> {
-        let area = self.workspace_list_rect();
-        let metrics = crate::ui::workspace_list_scroll_metrics(self, area);
-        let track = crate::ui::workspace_list_scrollbar_rect(self, area)?;
+        let frame = self.displayed_machine_frame()?;
+        if matches!(
+            frame.geometry.hit(col, row),
+            Some(crate::ui::sidebar::machines::RowKind::Header { .. })
+        ) {
+            return None;
+        }
+        let metrics = frame.metrics;
+        let track = frame.scrollbar?;
         if col < track.x
             || col >= track.x + track.width
             || row < track.y
@@ -51,9 +57,9 @@ impl AppState {
         row: u16,
         grab_row_offset: u16,
     ) -> Option<usize> {
-        let area = self.workspace_list_rect();
-        let metrics = crate::ui::workspace_list_scroll_metrics(self, area);
-        let track = crate::ui::workspace_list_scrollbar_rect(self, area)?;
+        let frame = self.displayed_machine_frame()?;
+        let metrics = frame.metrics;
+        let track = frame.scrollbar?;
         Some(crate::ui::scrollbar_offset_from_drag_row(
             metrics,
             track,
@@ -128,11 +134,20 @@ impl AppState {
 
     pub(crate) fn sidebar_new_button_rect(&self) -> Rect {
         let row = self
-            .sidebar_sections
-            .sections
+            .view
+            .machine_geometry
+            .rows
             .iter()
-            .find(|s| s.id == crate::ui::SectionId::Spaces)
-            .map_or(Rect::default(), |s| s.header);
+            .find(|r| {
+                matches!(
+                    &r.row.kind,
+                    crate::ui::sidebar::machines::RowKind::Header {
+                        runtime: crate::ui::sidebar::machines::RuntimeId::Local,
+                        ..
+                    }
+                )
+            })
+            .map_or(Rect::default(), |r| r.rect);
         if row == Rect::default() {
             return Rect::default();
         }
@@ -165,8 +180,17 @@ impl AppState {
     }
 
     pub(crate) fn global_menu_labels(&self) -> Vec<&'static str> {
-        let mut labels = vec!["settings", "keybinds", "reload config"];
-        if self.latest_release_notes_available {
+        let mut labels = vec!["keybinds", "reload config"];
+        if !self.managed_active() {
+            labels.insert(0, "settings");
+        }
+        if !self.embedded_app {
+            labels.push("connect machine");
+            if self.managed_active() {
+                labels.extend(["disconnect machine", "return to Local"]);
+            }
+        }
+        if self.latest_release_notes_available && !self.managed_active() {
             labels.push("what's new");
         }
         labels.push("detach");
@@ -244,20 +268,21 @@ impl AppState {
     }
 
     pub(super) fn workspace_at_row(&self, row: u16) -> Option<usize> {
-        let body = self.spaces_body();
+        let frame = self.displayed_machine_frame()?;
+        let body = frame.native;
         if body.width == 0 || row < body.y || row >= body.bottom() {
             return None;
         }
 
-        let cards = if self.view.workspace_card_areas.is_empty() {
-            crate::ui::compute_workspace_card_areas(self, self.view.sidebar_rect)
-        } else {
-            self.view.workspace_card_areas.clone()
+        let hit = frame
+            .geometry
+            .rows
+            .iter()
+            .find(|r| row >= r.rect.y && row < r.rect.bottom())?;
+        let crate::ui::sidebar::machines::RowKind::Workspace { intent, .. } = &hit.row.kind else {
+            return None;
         };
-
-        cards.iter().find_map(|card| {
-            (row >= card.rect.y && row < card.rect.y + card.rect.height).then_some(card.ws_idx)
-        })
+        crate::ui::sidebar::machines::actionable_local(self, intent)
     }
 
     #[cfg(test)]
@@ -268,20 +293,47 @@ impl AppState {
         None
     }
 
+    #[cfg(test)]
     pub(super) fn workspace_drop_index_at_row(
         &self,
         row: u16,
         source_ws_idx: usize,
     ) -> Option<usize> {
-        let area = self.workspace_list_rect();
-        if area == Rect::default() || row < area.y || row >= area.bottom() {
+        self.workspace_drop_index_at(self.displayed_machine_frame()?.native.x, row, source_ws_idx)
+    }
+
+    pub(super) fn workspace_drop_index_at(
+        &self,
+        col: u16,
+        row: u16,
+        source_ws_idx: usize,
+    ) -> Option<usize> {
+        let frame = self.displayed_machine_frame()?;
+        let area = frame.native;
+        if !area.contains(ratatui::layout::Position::new(col, row)) {
+            return None;
+        }
+        if !frame.geometry.local_drop_row(row) {
             return None;
         }
 
-        let cards = if self.view.workspace_card_areas.is_empty() {
-            crate::ui::compute_workspace_card_areas(self, self.view.sidebar_rect)
-        } else {
-            self.view.workspace_card_areas.clone()
+        // Choose the displayed destination before resolving its identity. A
+        // deleted destination must not fall through to the nearest live card.
+        let target_area = frame.geometry.rows.iter().filter(|area|
+            matches!(&area.row.kind, crate::ui::sidebar::machines::RowKind::Workspace { intent, .. } if intent.target.runtime == crate::ui::sidebar::machines::RuntimeId::Local))
+            .min_by_key(|area| area.rect.y.saturating_sub(row).max(row.saturating_sub(area.rect.bottom().saturating_sub(1))))?;
+        if col < target_area.rect.x || col >= target_area.rect.right() {
+            return None;
+        }
+        let crate::ui::sidebar::machines::RowKind::Workspace { intent, .. } = &target_area.row.kind
+        else {
+            return None;
+        };
+        let target_idx = crate::ui::sidebar::machines::actionable_local(self, intent)?;
+        let target = crate::app::state::WorkspaceCardArea {
+            ws_idx: target_idx,
+            rect: target_area.rect,
+            indented: false,
         };
         if self
             .workspaces
@@ -291,12 +343,6 @@ impl AppState {
         {
             return None;
         }
-        let target = cards.iter().min_by_key(|card| {
-            card.rect
-                .y
-                .saturating_sub(row)
-                .max(row.saturating_sub(card.rect.bottom().saturating_sub(1)))
-        })?;
         if target.ws_idx == source_ws_idx {
             return None;
         }
@@ -574,8 +620,8 @@ mod integration_views_sidebar {
             };
             draw(&mut app);
             for source in &sources {
-                let header = app.state.sidebar_sections.sections[0].header;
-                app.handle_mouse(mouse(MouseEventKind::ScrollDown, header.x, header.y));
+                let menu = app.state.sidebar_sections.menu;
+                app.handle_mouse(mouse(MouseEventKind::ScrollDown, menu.x, menu.y));
                 assert_eq!(
                     app.state.sidebar_section_focus,
                     crate::ui::SectionId::Integration(source.clone())
@@ -977,13 +1023,395 @@ mod tests {
     use crossterm::event::{MouseButton, MouseEventKind};
     use ratatui::{backend::TestBackend, layout::Rect, Terminal};
 
-    use super::super::{app_for_mouse_test, capture_snapshot, mouse, unique_temp_path};
+    use super::super::{
+        app_for_mouse_test, capture_snapshot, display_mouse_test_view as display, mouse,
+        unique_temp_path,
+    };
     use crate::{
         app::state::{AgentPanelSort, DragTarget, Mode},
         config::SidebarCollapsedModeConfig,
         detect::{Agent, AgentState},
         workspace::Workspace,
     };
+
+    fn machine_app() -> crate::app::App {
+        use crate::ui::sidebar::machines::{self, RuntimeId};
+        let mut app = app_for_mouse_test();
+        app.state.workspaces = vec![Workspace::test_new("local")];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        for endpoint in ["one", "two"] {
+            let mut inventory = machines::local_inventory(&app.state, false);
+            inventory.runtime = RuntimeId::Remote {
+                endpoint: endpoint.into(),
+                session: "session".into(),
+                incarnation: "boot".into(),
+            };
+            inventory.generation = 7;
+            inventory.label = endpoint.into();
+            app.state
+                .machine_presentation
+                .expanded
+                .insert(inventory.runtime.clone());
+            app.state.machine_inventories.push(inventory);
+        }
+        app
+    }
+
+    #[test]
+    fn undisplayed_inventory_changes_never_reinterpret_foreign_clicks_context_or_drop_release() {
+        use crate::ui::sidebar::machines::{ConnectionStatus, RowKind, RuntimeId};
+        for status in [ConnectionStatus::Ready, ConnectionStatus::Disconnected] {
+            for drag in [false, true] {
+                let mut app = machine_app();
+                app.state.machine_inventories[1].status = status.clone();
+                let screen = Rect::new(0, 0, 106, 40);
+                display(&mut app, screen);
+                let source = app.state.view.workspace_card_areas[0].rect;
+                let foreign = app
+                    .state
+                    .displayed_machine_frame()
+                    .unwrap()
+                    .geometry
+                    .rows
+                    .iter()
+                    .filter(|r| {
+                        !matches!(
+                            &r.row.kind,
+                            RowKind::Header {
+                                runtime: RuntimeId::Local,
+                                ..
+                            } | RowKind::Workspace {
+                                intent: crate::ui::sidebar::machines::WorkspaceIntent {
+                                    target: crate::ui::sidebar::machines::WorkspaceRef {
+                                        runtime: RuntimeId::Local,
+                                        ..
+                                    },
+                                    ..
+                                },
+                                ..
+                            }
+                        )
+                    })
+                    .map(|r| r.rect)
+                    .collect::<Vec<_>>();
+                if drag {
+                    app.handle_mouse(mouse(
+                        MouseEventKind::Down(MouseButton::Left),
+                        source.x + 2,
+                        source.y,
+                    ));
+                    app.handle_mouse(mouse(
+                        MouseEventKind::Drag(MouseButton::Left),
+                        foreign[0].x + 2,
+                        foreign[0].y,
+                    ));
+                }
+                app.state
+                    .workspaces
+                    .extend((0..8).map(|n| Workspace::test_new(&format!("appended-{n}"))));
+                // This is the pre-input/failed-frame projection, not a successful display.
+                crate::ui::compute_view(&mut app.state, screen);
+                let original = app
+                    .state
+                    .workspaces
+                    .iter()
+                    .map(|ws| ws.id.clone())
+                    .collect::<Vec<_>>();
+                for rect in &foreign {
+                    assert_eq!(app.state.workspace_at_row(rect.y), None);
+                    assert_eq!(app.state.workspace_drop_index_at_row(rect.y, 0), None);
+                    if !drag {
+                        app.handle_mouse(mouse(
+                            MouseEventKind::Down(MouseButton::Left),
+                            rect.x + 2,
+                            rect.y,
+                        ));
+                    }
+                    app.handle_mouse(mouse(
+                        MouseEventKind::Up(MouseButton::Left),
+                        rect.x + 2,
+                        rect.y,
+                    ));
+                    assert!(app.state.workspace_press.is_none());
+                    assert_eq!(app.state.active, Some(0));
+                    app.handle_mouse(mouse(
+                        MouseEventKind::Down(MouseButton::Right),
+                        rect.x + 2,
+                        rect.y,
+                    ));
+                    assert!(app.state.context_menu.is_none());
+                }
+                assert_eq!(
+                    app.state
+                        .workspaces
+                        .iter()
+                        .map(|ws| ws.id.clone())
+                        .collect::<Vec<_>>(),
+                    original
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn displayed_local_identity_survives_reorder_and_deleted_drop_target_is_rejected() {
+        for delete in [false, true] {
+            let mut app = app_for_mouse_test();
+            app.state.workspaces = ["a", "b", "c"].map(Workspace::test_new).into();
+            app.state.active = Some(0);
+            app.state.selected = 0;
+            let screen = Rect::new(0, 0, 106, 24);
+            display(&mut app, screen);
+            let source = app.state.view.workspace_card_areas[0].rect;
+            let target = app.state.view.workspace_card_areas[2].rect;
+            app.handle_mouse(mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                source.x + 2,
+                source.y,
+            ));
+            app.handle_mouse(mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                target.x + 2,
+                target.y,
+            ));
+            if delete {
+                app.state.workspaces.remove(2);
+            } else {
+                app.state.workspaces.swap(1, 2);
+            }
+            crate::ui::compute_view(&mut app.state, screen);
+            if delete {
+                assert_eq!(app.state.workspace_drop_index_at_row(target.y, 0), None);
+            }
+            app.handle_mouse(mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                target.x + 2,
+                target.y,
+            ));
+            let order = app
+                .state
+                .workspaces
+                .iter()
+                .map(|ws| ws.display_name())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                order,
+                if delete {
+                    vec!["a", "b"]
+                } else {
+                    vec!["c", "a", "b"]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_drag_feedback_and_release_reject_columns_outside_displayed_local_surface() {
+        for foreign_first in [false, true] {
+            for outside in [0, 1] {
+                let mut app = machine_app();
+                app.state.workspaces.push(Workspace::test_new("target"));
+                let screen = Rect::new(0, 0, 106, 40);
+                display(&mut app, screen);
+                let source = app.state.view.workspace_card_areas[0].rect;
+                let target = app.state.view.workspace_card_areas[1].rect;
+                let terminal_col = if outside == 0 {
+                    app.state.view.terminal_area.x + 2
+                } else {
+                    target.right()
+                };
+                let ids = app
+                    .state
+                    .workspaces
+                    .iter()
+                    .map(|ws| ws.id.clone())
+                    .collect::<Vec<_>>();
+                app.handle_mouse(mouse(
+                    MouseEventKind::Down(MouseButton::Left),
+                    source.x + 2,
+                    source.y,
+                ));
+                if foreign_first {
+                    let foreign = app.state.displayed_machine_frame().unwrap().geometry.rows.iter().find(|r| matches!(&r.row.kind,
+                        crate::ui::sidebar::machines::RowKind::Header { runtime, .. } if *runtime != crate::ui::sidebar::machines::RuntimeId::Local)).unwrap().rect;
+                    app.handle_mouse(mouse(
+                        MouseEventKind::Drag(MouseButton::Left),
+                        foreign.x + 2,
+                        foreign.y,
+                    ));
+                } else {
+                    app.handle_mouse(mouse(
+                        MouseEventKind::Drag(MouseButton::Left),
+                        terminal_col,
+                        target.y,
+                    ));
+                }
+                assert!(matches!(
+                    app.state.drag.as_ref().map(|drag| &drag.target),
+                    Some(DragTarget::WorkspaceReorder {
+                        insert_idx: None,
+                        ..
+                    })
+                ));
+                // No intervening drag event at the release position.
+                app.handle_mouse(mouse(
+                    MouseEventKind::Up(MouseButton::Left),
+                    terminal_col,
+                    target.y,
+                ));
+                assert_eq!(
+                    app.state
+                        .workspaces
+                        .iter()
+                        .map(|ws| ws.id.clone())
+                        .collect::<Vec<_>>(),
+                    ids
+                );
+                assert!(app.state.drag.is_none());
+                assert!(app.state.workspace_press.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn displayed_headers_revalidate_generation_and_local_click_revalidates_exact_id() {
+        use crate::ui::sidebar::machines::{RowKind, RuntimeId};
+        let mut app = machine_app();
+        let screen = Rect::new(0, 0, 106, 40);
+        crate::ui::compute_view(&mut app.state, screen);
+        let local = app.state.view.workspace_card_areas[0].rect;
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            local.x + 2,
+            local.y,
+        ));
+        assert!(
+            app.state.workspace_press.is_none(),
+            "computed-only geometry is not interactive"
+        );
+        display(&mut app, screen);
+        let header = app.state.displayed_machine_frame().unwrap().geometry.rows.iter().find(|r|
+            matches!(&r.row.kind, RowKind::Header { runtime, .. } if *runtime != RuntimeId::Local)).unwrap().rect;
+        let expanded = app.state.machine_presentation.expanded.clone();
+        app.state.machine_inventories[0].generation += 1;
+        app.state.workspaces.push(Workspace::test_new("inserted"));
+        crate::ui::compute_view(&mut app.state, screen);
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            header.x + 2,
+            header.y,
+        ));
+        assert_eq!(app.state.machine_presentation.expanded, expanded);
+        assert!(app.state.workspace_press.is_none());
+        let id = app.state.workspaces[0].id.clone();
+        app.state.workspaces.swap(0, 1);
+        crate::ui::compute_view(&mut app.state, screen);
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            local.x + 2,
+            local.y,
+        ));
+        assert_eq!(app.state.workspace_press.as_ref().unwrap().workspace_id, id);
+        app.handle_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            local.x + 2,
+            local.y,
+        ));
+        assert_eq!(app.state.workspaces[app.state.active.unwrap()].id, id);
+        app.state.workspaces.remove(1);
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        crate::ui::compute_view(&mut app.state, screen);
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            local.x + 2,
+            local.y,
+        ));
+        assert!(app.state.workspace_press.is_none());
+    }
+
+    #[test]
+    fn first_machine_row_wheel_reaches_all_rows_with_one_column_and_preserves_peer_routes() {
+        use crate::ui::sidebar::machines::RowKind;
+        for peers in [false, true] {
+            let mut app = machine_app();
+            app.state.sidebar_min_width = 2;
+            app.state.sidebar_max_width = 2;
+            app.state.sidebar_width = 2;
+            if peers {
+                app.state
+                    .integration_views
+                    .reconfigure(vec!["peer".into()])
+                    .unwrap();
+            }
+            let screen = Rect::new(0, 0, 106, if peers { 6 } else { 3 });
+            display(&mut app, screen);
+            let native = app.state.displayed_machine_frame().unwrap().native;
+            assert_eq!(native.width, 1);
+            assert!(app
+                .state
+                .displayed_machine_frame()
+                .unwrap()
+                .scrollbar
+                .is_none());
+            let max = app
+                .state
+                .displayed_machine_frame()
+                .unwrap()
+                .metrics
+                .max_offset_from_bottom;
+            let mut reached = std::collections::HashSet::new();
+            for scroll in 0..=max {
+                let frame = app.state.displayed_machine_frame().unwrap();
+                assert!(!frame.geometry.rows.is_empty());
+                for row in &frame.geometry.rows {
+                    assert_eq!(row.rect.width, 1);
+                    let key = match &row.row.kind {
+                        RowKind::Header { runtime, .. } => format!("header:{runtime:?}"),
+                        RowKind::Workspace { intent, .. } => {
+                            assert_eq!(
+                                app.state.workspace_at_row(row.rect.y),
+                                crate::ui::sidebar::machines::resolve_local(&app.state, intent)
+                            );
+                            format!("workspace:{:?}", intent.target)
+                        }
+                        RowKind::Status { .. } => unreachable!(),
+                    };
+                    reached.insert(key);
+                }
+                assert_eq!(app.state.workspace_scroll, scroll);
+                if scroll < max {
+                    app.handle_mouse(mouse(MouseEventKind::ScrollDown, native.x, native.y));
+                    assert_eq!(app.state.workspace_scroll, scroll + 1);
+                    assert_eq!(app.state.sidebar_section_offset, 0);
+                    display(&mut app, screen);
+                }
+            }
+            assert_eq!(reached.len(), 6);
+            app.handle_mouse(mouse(MouseEventKind::ScrollUp, native.x, native.y));
+            assert_eq!(app.state.workspace_scroll, max - 1);
+        }
+        let mut app = machine_app();
+        app.state
+            .integration_views
+            .reconfigure((0..8).map(|n| format!("peer{n}")).collect())
+            .unwrap();
+        let screen = Rect::new(0, 0, 106, 3);
+        display(&mut app, screen);
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 0, 0));
+        assert_eq!(app.state.sidebar_section_offset, 1);
+        display(&mut app, screen);
+        let header = app
+            .state
+            .displayed_machine_frame()
+            .unwrap()
+            .sections
+            .sections[0]
+            .header;
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, header.x, header.y));
+        assert_eq!(app.state.sidebar_section_offset, 2);
+    }
 
     fn rendered(app: &crate::app::App) -> ratatui::buffer::Buffer {
         let screen = app.state.screen_rect();
@@ -1019,12 +1447,12 @@ mod tests {
                     .iter()
                     .map(|ws| ws.id.clone())
                     .collect::<Vec<_>>();
-                crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 12));
+                display(&mut app, Rect::new(0, 0, 106, 12));
                 let cards = app.state.view.workspace_card_areas.clone();
                 let body = app.state.spaces_body();
                 assert_eq!(
                     cards.iter().map(|c| c.rect.y).collect::<Vec<_>>(),
-                    vec![body.y, body.y + 1, body.y + 2]
+                    vec![body.y + 1, body.y + 2, body.y + 3]
                 );
                 app.handle_mouse(mouse(
                     MouseEventKind::Down(MouseButton::Left),
@@ -1094,7 +1522,7 @@ mod tests {
                 app.state.sidebar_spaces.rows =
                     vec![vec![crate::config::SpaceSidebarToken::Workspace]];
                 app.state.sidebar_spaces.row_gap = 0;
-                crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 16));
+                display(&mut app, Rect::new(0, 0, 106, 16));
                 let from = app
                     .state
                     .view
@@ -1198,7 +1626,7 @@ mod tests {
         app.state.active = Some(0);
         app.state.selected = 0;
         app.state.sidebar_collapsed = true;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 16));
+        display(&mut app, Rect::new(0, 0, 106, 16));
         let buffer = rendered(&app);
         let child = app
             .state
@@ -1268,7 +1696,7 @@ mod tests {
                     app.state.sidebar_collapsed = true;
                     app.state.active = Some(active);
                     app.state.selected = active;
-                    crate::ui::compute_view(&mut app.state, screen);
+                    display(&mut app, screen);
                     if collapsed {
                         let parent = app.state.view.workspace_card_areas[0].rect;
                         app.handle_mouse(mouse(
@@ -1285,7 +1713,7 @@ mod tests {
                         vec![0, 2, 1, 3, 4, 5, 6, 7, 8]
                     };
                     app.state.workspace_scroll = scroll;
-                    crate::ui::compute_view(&mut app.state, screen);
+                    display(&mut app, screen);
                     assert_eq!(app.state.visible_workspace_order(), expected_order);
                     let cards = app.state.view.workspace_card_areas.clone();
                     assert!(!cards.is_empty());
@@ -1299,7 +1727,7 @@ mod tests {
                         app.state.selected = active;
                         app.state.mode = Mode::Terminal;
                         app.state.workspace_scroll = scroll;
-                        crate::ui::compute_view(&mut app.state, screen);
+                        display(&mut app, screen);
                         assert_eq!(app.state.visible_workspace_order(), expected_order);
                         let number = expected_order
                             .iter()
@@ -1308,7 +1736,7 @@ mod tests {
                             + 1;
                         assert!(number <= 9);
                         if card.rect.y == app.state.spaces_body().y {
-                            assert_eq!(number, app.state.workspace_scroll + 1);
+                            assert_eq!(number, app.state.workspace_scroll);
                         }
                         let buffer = rendered(&app);
                         let label = (card.rect.x..card.rect.right())
@@ -1342,7 +1770,7 @@ mod tests {
     fn compact_visible_menu_opens_bounded_global_menu_but_hidden_has_no_launcher() {
         let mut app = app_for_mouse_test();
         app.state.sidebar_collapsed = true;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 16));
+        display(&mut app, Rect::new(0, 0, 106, 16));
         let launcher = app.state.global_launcher_rect();
         let buffer = rendered(&app);
         assert_eq!(buffer[(launcher.x, launcher.y)].symbol(), "m");
@@ -1363,7 +1791,7 @@ mod tests {
         );
         app.state.mode = Mode::Terminal;
         app.state.sidebar_collapsed_mode = SidebarCollapsedModeConfig::Hidden;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 16));
+        display(&mut app, Rect::new(0, 0, 106, 16));
         assert_eq!(app.state.global_launcher_rect(), Rect::default());
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
@@ -1482,6 +1910,7 @@ mod tests {
                 "settings",
                 "keybinds",
                 "reload config",
+                "connect machine",
                 "what's new",
                 "detach"
             ]
@@ -1503,14 +1932,20 @@ mod tests {
 
         assert_eq!(
             app.state.global_menu_labels(),
-            vec!["settings", "keybinds", "reload config", "detach"]
+            vec![
+                "settings",
+                "keybinds",
+                "reload config",
+                "connect machine",
+                "detach"
+            ]
         );
 
         let menu = app.state.global_menu_rect();
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             menu.x + 2,
-            menu.y + 4,
+            menu.y + 5,
         ));
 
         assert!(app.state.detach_requested);
@@ -1529,6 +1964,7 @@ mod tests {
                 "settings",
                 "keybinds",
                 "reload config",
+                "connect machine",
                 "what's new",
                 "detach"
             ]
@@ -2005,7 +2441,7 @@ mod tests {
         app.state.workspaces = vec![Workspace::test_new("a"), Workspace::test_new("b")];
         app.state.active = Some(0);
         app.state.selected = 0;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let target_row = app.state.view.workspace_card_areas[1].rect.y;
 
         app.handle_mouse(mouse(
@@ -2023,6 +2459,186 @@ mod tests {
         let snapshot = capture_snapshot(&app.state);
         assert_eq!(snapshot.active, Some(1));
         assert_eq!(snapshot.selected, 1);
+    }
+
+    #[test]
+    fn workspace_press_revalidates_exact_identity_after_reorder_or_deletion() {
+        for delete in [false, true] {
+            let mut app = app_for_mouse_test();
+            app.state.workspaces = vec![
+                Workspace::test_new("a"),
+                Workspace::test_new("b"),
+                Workspace::test_new("c"),
+            ];
+            app.state.active = Some(0);
+            app.state.selected = 0;
+            display(&mut app, Rect::new(0, 0, 106, 24));
+            let card = app.state.view.workspace_card_areas[1].rect;
+            let pressed_id = app.state.workspaces[1].id.clone();
+            app.handle_mouse(mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                card.x + 2,
+                card.y,
+            ));
+            assert_eq!(
+                app.state.workspace_press.as_ref().unwrap().workspace_id,
+                pressed_id
+            );
+            if delete {
+                app.state.workspaces.remove(1);
+            } else {
+                app.state.workspaces.swap(1, 2);
+            }
+            // Leave cached card geometry deliberately stale.
+            app.handle_mouse(mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                card.x + 2,
+                card.y,
+            ));
+            assert_eq!(app.state.active, if delete { Some(0) } else { Some(2) });
+            assert!(app.state.workspace_press.is_none());
+        }
+    }
+
+    #[test]
+    fn remote_headers_status_and_workspaces_never_fall_through_to_local_mouse_actions() {
+        use crate::ui::sidebar::machines::{self, ConnectionStatus, RowKind, RuntimeId};
+        let mut app = app_for_mouse_test();
+        app.state.workspaces = vec![Workspace::test_new("a"), Workspace::test_new("b")];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        let local = machines::local_inventory(&app.state, false);
+        for endpoint in ["first", "second"] {
+            let mut remote = local.clone();
+            remote.runtime = RuntimeId::Remote {
+                endpoint: endpoint.into(),
+                session: "same".into(),
+                incarnation: "boot".into(),
+            };
+            remote.generation = 9;
+            remote.active = false;
+            for ws in &mut remote.workspaces {
+                ws.active = false;
+                ws.selected = false;
+            }
+            app.state
+                .machine_presentation
+                .expanded
+                .insert(remote.runtime.clone());
+            app.state.machine_inventories.push(remote);
+        }
+        display(&mut app, Rect::new(0, 0, 106, 40));
+        let source = app.state.view.workspace_card_areas[0].rect;
+        let original = app
+            .state
+            .workspaces
+            .iter()
+            .map(|ws| ws.id.clone())
+            .collect::<Vec<_>>();
+        for row in app.state.view.machine_geometry.rows.clone() {
+            if matches!(&row.row.kind, RowKind::Workspace { intent, .. } if intent.target.runtime != RuntimeId::Local)
+            {
+                app.handle_mouse(mouse(
+                    MouseEventKind::Down(MouseButton::Left),
+                    row.rect.x + 2,
+                    row.rect.y,
+                ));
+                app.handle_mouse(mouse(
+                    MouseEventKind::Up(MouseButton::Left),
+                    row.rect.x + 2,
+                    row.rect.y,
+                ));
+                assert!(app.state.workspace_press.is_none());
+                assert_eq!(app.state.active, Some(0));
+                assert_eq!(app.state.workspace_drop_index_at_row(row.rect.y, 0), None);
+                app.handle_mouse(mouse(
+                    MouseEventKind::Down(MouseButton::Left),
+                    source.x + 2,
+                    source.y,
+                ));
+                app.handle_mouse(mouse(
+                    MouseEventKind::Drag(MouseButton::Left),
+                    row.rect.x + 2,
+                    row.rect.y,
+                ));
+                app.handle_mouse(mouse(
+                    MouseEventKind::Up(MouseButton::Left),
+                    row.rect.x + 2,
+                    row.rect.y,
+                ));
+                assert_eq!(
+                    app.state
+                        .workspaces
+                        .iter()
+                        .map(|ws| ws.id.clone())
+                        .collect::<Vec<_>>(),
+                    original
+                );
+            }
+        }
+        app.state.machine_inventories[0].status = ConnectionStatus::Disconnected;
+        app.state.machine_inventories[1].status = ConnectionStatus::Unsupported("contract".into());
+        display(&mut app, Rect::new(0, 0, 106, 40));
+        for row in app.state.view.machine_geometry.rows.clone() {
+            if matches!(row.row.kind, RowKind::Status { .. }) {
+                app.handle_mouse(mouse(
+                    MouseEventKind::Down(MouseButton::Left),
+                    row.rect.x + 2,
+                    row.rect.y,
+                ));
+                app.handle_mouse(mouse(
+                    MouseEventKind::Up(MouseButton::Left),
+                    row.rect.x + 2,
+                    row.rect.y,
+                ));
+                assert!(app.state.workspace_press.is_none());
+                assert_eq!(app.state.workspace_drop_index_at_row(row.rect.y, 0), None);
+            }
+        }
+        let remote_header = app.state.view.machine_geometry.rows.iter().find(|r|
+            matches!(&r.row.kind, RowKind::Header { runtime, .. } if *runtime != RuntimeId::Local)).unwrap().rect;
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            remote_header.x + 2,
+            remote_header.y,
+        ));
+        assert_eq!(app.state.active, Some(0));
+        assert!(app.state.workspace_press.is_none());
+        assert_eq!(app.state.machine_presentation.expanded.len(), 1);
+    }
+
+    #[test]
+    fn dragging_revalidates_source_id_after_reorder_before_release() {
+        let mut app = app_for_mouse_test();
+        app.state.workspaces = vec![
+            Workspace::test_new("a"),
+            Workspace::test_new("b"),
+            Workspace::test_new("c"),
+            Workspace::test_new("d"),
+        ];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        display(&mut app, Rect::new(0, 0, 106, 24));
+        let source = app.state.view.workspace_card_areas[0].rect;
+        let target = app.state.view.workspace_card_areas[3].rect;
+        let source_id = app.state.workspaces[0].id.clone();
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            source.x + 2,
+            source.y,
+        ));
+        app.handle_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            target.x + 2,
+            target.y,
+        ));
+        app.state.move_workspace(0, 2);
+        app.handle_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            target.x + 2,
+            target.y,
+        ));
+        assert_eq!(app.state.workspaces.last().unwrap().id, source_id);
     }
 
     #[test]
@@ -2044,7 +2660,7 @@ mod tests {
         }
         app.state.active = None;
         app.state.mode = Mode::Terminal;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let parent = app.state.view.workspace_card_areas[0].rect;
 
         app.handle_mouse(mouse(
@@ -2081,7 +2697,7 @@ mod tests {
         }
         app.state.active = None;
         app.state.mode = Mode::Terminal;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let parent = app.state.view.workspace_card_areas[0].rect;
 
         app.handle_mouse(mouse(
@@ -2124,7 +2740,7 @@ mod tests {
         app.state.active = Some(0);
         app.state.selected = 0;
         app.state.mode = Mode::Navigate;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 30));
+        display(&mut app, Rect::new(0, 0, 106, 30));
         let list = app.state.workspace_list_rect();
         assert!(!crate::ui::should_show_scrollbar(
             crate::ui::workspace_list_scroll_metrics(&app.state, list)
@@ -2149,7 +2765,7 @@ mod tests {
         let selected_id = app.state.workspaces[2].id.clone();
         app.state.active = Some(1);
         app.state.selected = 2;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let packed_boundary_row = app.state.view.workspace_card_areas[1].rect.y;
         assert_eq!(
             app.state
@@ -2216,7 +2832,7 @@ mod tests {
         app.state.workspaces = vec![ws];
         app.state.active = Some(0);
         app.state.selected = 0;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 65, 20));
+        display(&mut app, Rect::new(0, 0, 65, 20));
 
         let right = app.state.view.tab_scroll_right_hit_area;
         assert!(right.width > 0);
@@ -2252,7 +2868,7 @@ mod tests {
         app.state.selected = 0;
         app.state.tab_scroll = usize::MAX;
         app.state.tab_scroll_follow_active = false;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 65, 20));
+        display(&mut app, Rect::new(0, 0, 65, 20));
 
         let last_idx = app.state.workspaces[0].tabs.len() - 1;
         let target = app.state.view.tab_hit_areas[last_idx];
@@ -2285,7 +2901,7 @@ mod tests {
         app.state.workspaces = vec![ws];
         app.state.active = Some(0);
         app.state.selected = 0;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
 
         let source = app.state.view.tab_hit_areas[0];
         let last = app.state.view.tab_hit_areas[2];
@@ -2389,7 +3005,7 @@ mod tests {
             .unwrap()
             .cwd = second_repo.clone();
         app.state.sidebar_spaces.row_gap = 1;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        display(&mut app, Rect::new(0, 0, 106, 20));
 
         let area = app.state.workspace_list_rect();
         let top_slot = crate::ui::workspace_drop_indicator_row(&app.state, area, 1, 0).unwrap();
@@ -2397,7 +3013,8 @@ mod tests {
             crate::ui::workspace_drop_indicator_row(&app.state, area, 0, 2).unwrap();
 
         assert!(top_slot < gap_below_first);
-        for row in area.y..=top_slot {
+        assert_eq!(app.state.workspace_drop_index_at_row(area.y, 1), None);
+        for row in area.y + 1..=top_slot {
             assert_eq!(app.state.workspace_drop_index_at_row(row, 1), Some(0));
         }
         assert_eq!(
@@ -2417,7 +3034,7 @@ mod tests {
             Workspace::test_new("b"),
             Workspace::test_new("c"),
         ];
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 24));
+        display(&mut app, Rect::new(0, 0, 106, 24));
 
         let cards = &app.state.view.workspace_card_areas;
         let bottom_slot = crate::ui::workspace_drop_indicator_row(
@@ -2449,7 +3066,7 @@ mod tests {
         ];
         app.state.active = Some(1);
         app.state.selected = 1;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 40));
+        display(&mut app, Rect::new(0, 0, 106, 40));
 
         let cards = &app.state.view.workspace_card_areas;
         let order = cards.iter().map(|card| card.ws_idx).collect::<Vec<_>>();
@@ -2481,7 +3098,7 @@ mod tests {
         ];
         app.state.active = Some(0);
         app.state.selected = 0;
-        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 40));
+        display(&mut app, Rect::new(0, 0, 106, 40));
 
         let source = app
             .state
@@ -2568,8 +3185,7 @@ mod tests {
     #[test]
     fn section_header_toggle_cannot_start_a_divider_drag() {
         let mut app = app_for_mouse_test();
-        app.state
-            .compute_sidebar_sections(app.state.view.sidebar_rect);
+        display(&mut app, Rect::new(0, 0, 106, 20));
         let divider = app.state.sidebar_sections.sections[0].header;
 
         app.handle_mouse(mouse(

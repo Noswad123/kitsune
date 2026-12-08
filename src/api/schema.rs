@@ -62,12 +62,14 @@ pub(crate) fn retired_request_response(request: &Request) -> Option<serde_json::
 }
 
 pub mod agents;
+pub mod attachments;
 pub mod common;
 pub mod events;
 pub mod integration_views;
 pub mod integrations;
 pub mod panes;
 pub mod response;
+pub mod runtime;
 pub mod server;
 pub mod session;
 pub mod tabs;
@@ -76,12 +78,14 @@ pub mod workspaces;
 pub mod worktrees;
 
 pub use agents::*;
+pub use attachments::*;
 pub use common::*;
 pub use events::*;
 pub use integration_views::*;
 pub use integrations::*;
 pub use panes::*;
 pub use response::*;
+pub use runtime::*;
 pub use server::*;
 pub use session::{AnnotationInfo, CommandSubmissionInfo, ProcessObservationInfo, SessionSnapshot};
 pub use tabs::*;
@@ -106,6 +110,34 @@ pub struct Request {
 // the simple serde shape and avoids boxing churn across every caller.
 #[allow(clippy::large_enum_variant)]
 pub enum Method {
+    #[serde(rename = "attachment.connect")]
+    AttachmentConnect(AttachmentConnectParams),
+    #[serde(rename = "attachment.inventory")]
+    AttachmentInventory(AttachmentTarget),
+    #[serde(rename = "attachment.refresh")]
+    AttachmentRefresh(AttachmentTarget),
+    #[serde(rename = "attachment.focus")]
+    AttachmentFocus(AttachmentFocusParams),
+    #[serde(rename = "attachment.focus_status")]
+    AttachmentFocusStatus(AttachmentOperationRef),
+    #[serde(rename = "attachment.paste")]
+    AttachmentPaste(AttachmentPasteParams),
+    #[serde(rename = "attachment.release_input")]
+    AttachmentReleaseInput(AttachmentTarget),
+    #[serde(rename = "attachment.open")]
+    AttachmentOpen(AttachmentOpenParams),
+    #[serde(rename = "attachment.list")]
+    AttachmentList(EmptyParams),
+    #[serde(rename = "attachment.inspect")]
+    AttachmentInspect(AttachmentTarget),
+    #[serde(rename = "attachment.read")]
+    AttachmentRead(AttachmentReadParams),
+    #[serde(rename = "attachment.write")]
+    AttachmentWrite(AttachmentWriteParams),
+    #[serde(rename = "attachment.resize")]
+    AttachmentResize(AttachmentResizeParams),
+    #[serde(rename = "attachment.close")]
+    AttachmentClose(AttachmentTarget),
     #[serde(rename = "ping")]
     Ping(PingParams),
     #[serde(rename = "server.stop")]
@@ -127,6 +159,10 @@ pub enum Method {
     ClientWindowTitleClear(EmptyParams),
     #[serde(rename = "session.snapshot")]
     SessionSnapshot(EmptyParams),
+    #[serde(rename = "runtime.describe")]
+    RuntimeDescribe(EmptyParams),
+    #[serde(rename = "runtime.focus_workspace")]
+    RuntimeFocusWorkspace(RuntimeFocusWorkspaceParams),
     #[serde(rename = "terminal.inspect")]
     TerminalInspect(TerminalInspectParams),
     #[serde(rename = "terminal.focus")]

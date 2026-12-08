@@ -946,7 +946,9 @@ impl AppState {
             return;
         }
 
-        if self.sidebar_collapsed {
+        if self.sidebar_collapsed
+            && self.sidebar_collapsed_mode == crate::config::SidebarCollapsedModeConfig::Hidden
+        {
             return;
         }
 
@@ -959,6 +961,8 @@ impl AppState {
         }) else {
             return;
         };
+        // The Local heading is an unnumbered item in the same scroll stream.
+        let target_entry_idx = target_entry_idx + 1;
 
         self.workspace_scroll = crate::ui::normalized_workspace_scroll(
             self,
@@ -1002,7 +1006,9 @@ impl AppState {
             return;
         }
 
-        let row_range = crate::ui::mobile_switcher_workspace_doc_range(self, idx);
+        let Some(row_range) = crate::ui::mobile_switcher_workspace_doc_range(self, idx) else {
+            return;
+        };
         let visible_start = self.mobile_switcher_scroll;
         let visible_end = visible_start.saturating_add(viewport.height as usize);
         if row_range.start < visible_start {
@@ -1059,21 +1065,31 @@ impl AppState {
     pub(crate) fn visible_workspace_order(&self) -> Vec<usize> {
         // Mobile always shows the worktree tree expanded, so its visible order
         // must ignore collapse state to match what the switcher renders.
-        let entries = if self.view.layout == ViewLayout::Mobile {
-            crate::ui::workspace_list_entries_expanded(self)
-        } else {
-            crate::ui::workspace_list_entries(self)
-        };
-        let order = entries
+        crate::ui::sidebar::machines::rows(self, self.view.layout == ViewLayout::Mobile)
             .into_iter()
-            .map(|entry| match entry {
-                crate::ui::WorkspaceListEntry::Workspace { ws_idx, .. } => ws_idx,
+            .filter_map(|row| match row.kind {
+                crate::ui::sidebar::machines::RowKind::Workspace { intent, .. } => {
+                    crate::ui::sidebar::machines::resolve_local(self, &intent)
+                }
+                _ => None,
             })
-            .collect::<Vec<_>>();
-        if order.is_empty() {
-            (0..self.workspaces.len()).collect()
-        } else {
-            order
+            .collect::<Vec<_>>()
+    }
+
+    /// Only explicit Local keyboard navigation calls this. Projection and
+    /// ordinary runtime focus updates must not unfold a machine.
+    pub(crate) fn reveal_local_machine(&mut self) {
+        self.sidebar_section_focus = crate::ui::SectionId::Spaces;
+        self.sidebar_section_offset = 0;
+        self.integration_views_displayed = None;
+        if self
+            .collapsed_sidebar_sections
+            .remove(&crate::ui::SectionId::Spaces)
+        {
+            self.mark_session_dirty();
+        }
+        if self.view.layout == ViewLayout::Desktop && !self.embedded_app {
+            self.compute_sidebar_sections(self.view.sidebar_rect);
         }
     }
 
@@ -1086,6 +1102,9 @@ impl AppState {
             return;
         }
         let order = self.visible_workspace_order();
+        if order.is_empty() {
+            return;
+        }
         let current_pos = order
             .iter()
             .position(|idx| *idx == self.selected)
@@ -1104,8 +1123,12 @@ impl AppState {
         if self.workspaces.is_empty() {
             return;
         }
+        self.reveal_local_machine();
         let current = self.active.unwrap_or(self.selected);
         let order = self.visible_workspace_order();
+        if order.is_empty() {
+            return;
+        }
         let current_pos = order.iter().position(|idx| *idx == current).unwrap_or(0);
         let next = order[(current_pos + 1) % order.len()];
         self.switch_workspace(next);
@@ -1116,8 +1139,12 @@ impl AppState {
         if self.workspaces.is_empty() {
             return;
         }
+        self.reveal_local_machine();
         let current = self.active.unwrap_or(self.selected);
         let order = self.visible_workspace_order();
+        if order.is_empty() {
+            return;
+        }
         let current_pos = order.iter().position(|idx| *idx == current).unwrap_or(0);
         let prev = if current_pos == 0 {
             order[order.len() - 1]

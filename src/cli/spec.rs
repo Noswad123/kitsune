@@ -30,6 +30,8 @@ pub(super) fn command() -> Command {
         .subcommand(config_command())
         .subcommand(server_command())
         .subcommand(api_command())
+        .subcommand(attachment_command())
+        .subcommand(remote_command())
         .subcommand(workspace_command())
         .subcommand(worktree_command())
         .subcommand(tab_command())
@@ -59,6 +61,15 @@ pub(super) fn print_requested_help(args: &[String]) -> std::io::Result<bool> {
 }
 
 fn write_requested_help(args: &[String], output: &mut impl Write) -> std::io::Result<bool> {
+    if args.get(1).map(String::as_str) == Some("attachment") {
+        if let Err(error) = attachment_command().try_get_matches_from(&args[1..]) {
+            if error.kind() == clap::error::ErrorKind::DisplayHelp {
+                write!(output, "{error}")?;
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
     let Some(help_index) = args
         .iter()
         .position(|arg| matches!(arg.as_str(), "--help" | "-h"))
@@ -152,16 +163,148 @@ fn server_command() -> Command {
         )
 }
 
-fn api_command() -> Command {
+pub(super) fn api_command() -> Command {
     Command::new("api")
         .about("Inspect socket API metadata and live runtime state")
         .subcommand(Command::new("snapshot").about("Print the live session snapshot"))
+        .subcommand(
+            Command::new("describe")
+                .about("Print runtime identity and workspace inventory as JSON"),
+        )
+        .subcommand(
+            Command::new("focus-workspace")
+                .about("Focus an exact workspace ID in the expected runtime")
+                .arg(
+                    required("workspace_id", "WORKSPACE_ID")
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                        .help("Exact discovered workspace ID; no names, positions, or aliases"),
+                )
+                .arg(
+                    option("expected-incarnation", "TOKEN")
+                        .required(true)
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                        .help("Runtime incarnation returned by api describe"),
+                ),
+        )
         .subcommand(
             Command::new("schema")
                 .about("Print or write the bundled API schema")
                 .arg(json_flag())
                 .arg(path_option("output", "PATH")),
         )
+}
+
+pub(super) fn remote_command() -> Command {
+    let endpoint = |command: Command| {
+        command
+            .arg(
+                required("target", "TARGET")
+                    .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                    .help("SSH destination or configured host alias"),
+            )
+            .arg(
+                option("session", "NAME")
+                    .required(true)
+                    .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                    .help("Explicit remote session; never inherited from the local session"),
+            )
+            .arg(
+                option("binary", "PROGRAM")
+                    .default_value("kitsune")
+                    .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                    .help("One remote executable, not a shell fragment"),
+            )
+    };
+    Command::new("remote")
+        .about("Run bounded one-shot SSH runtime control (JSON output)")
+        .disable_help_subcommand(true)
+        .subcommand_required(true)
+        .subcommand(endpoint(
+            Command::new("describe").about("Describe an existing remote runtime as JSON"),
+        ))
+        .subcommand(
+            endpoint(Command::new("focus-workspace").about("Focus an exact remote workspace ID"))
+                .arg(
+                    required("workspace_id", "WORKSPACE_ID")
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new()),
+                )
+                .arg(
+                    option("expected-incarnation", "TOKEN")
+                        .required(true)
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                        .help("Exact runtime incarnation returned by remote describe"),
+                ),
+        )
+}
+
+pub(super) fn attachment_command() -> Command {
+    let opaque = |arg: Arg| arg.value_parser(clap::builder::NonEmptyStringValueParser::new());
+    let dimensions = |command: Command, defaults: bool| {
+        let cols = option("cols", "N").value_parser(clap::value_parser!(u16).range(1..=512));
+        let rows = option("rows", "N").value_parser(clap::value_parser!(u16).range(1..=256));
+        if defaults {
+            command
+                .arg(cols.default_value("80"))
+                .arg(rows.default_value("24"))
+        } else {
+            command.arg(cols.required(true)).arg(rows.required(true))
+        }
+    };
+    let target = |command: Command| {
+        command
+            .arg(
+                opaque(required("attachment_id", "ID"))
+                    .help("Exact opaque attachment ID; no aliases"),
+            )
+            .arg(
+                option("generation", "G")
+                    .required(true)
+                    .value_parser(clap::value_parser!(u64).range(1..)),
+            )
+    };
+    Command::new("attachment")
+        .bin_name(crate::product::command("attachment"))
+        .about("Manage remote attachments through the existing local server (JSON output)")
+        .disable_help_subcommand(true)
+        .subcommand_required(true)
+        .subcommand(dimensions(Command::new("open")
+            .about("Open a server-owned remote attachment")
+            .arg(opaque(required("target", "TARGET")))
+            .arg(opaque(option("remote-session", "REMOTE").required(true))
+                .help("Explicit remote session, distinct from local --session routing"))
+            .arg(opaque(option("expected-incarnation", "TOKEN").required(true)))
+            .arg(opaque(option("binary", "PROGRAM").default_value("kitsune"))), true))
+        .subcommand(dimensions(Command::new("connect")
+            .about("Discover and connect asynchronously to a server-owned runtime")
+            .arg(opaque(required("target", "TARGET")))
+            .arg(opaque(option("remote-session", "REMOTE").default_value("default"))
+                .help("Remote session, distinct from local --session routing"))
+            .arg(opaque(option("binary", "PROGRAM").default_value("kitsune"))), true))
+        .subcommand(target(Command::new("inventory").about("Read cached structured runtime inventory without waiting for SSH")))
+        .subcommand(target(Command::new("refresh").about("Request a coalesced asynchronous inventory refresh")))
+        .subcommand(target(Command::new("focus")
+            .about("Queue one checked exact-workspace focus; never automatically retried")
+            .arg(opaque(option("expected-incarnation", "TOKEN").required(true)))
+            .arg(opaque(option("workspace-id", "ID").required(true)))))
+        .subcommand(target(Command::new("focus-status")
+            .about("Read retained status for an exact focus operation")
+            .arg(opaque(option("operation-id", "ID").required(true)))))
+        .subcommand(target(Command::new("paste")
+            .about("Atomically queue at most 65536 UTF-8 bytes as structured paste")
+            .arg(option("text", "TEXT").required(true))))
+        .subcommand(target(Command::new("release-input").about("Cancel queued old input and queue a reserved release barrier")))
+        .subcommand(Command::new("list").about("List local server attachments"))
+        .subcommand(target(Command::new("inspect").about("Inspect an exact attachment generation")))
+        .subcommand(target(Command::new("read")
+            .about("Read complete base64 ANSI frames as JSON; never decode to the physical terminal")
+            .arg(option("after", "CURSOR").value_parser(clap::value_parser!(u64)))
+            .arg(option("max-bytes", "N").default_value("4194304")
+                .value_parser(clap::value_parser!(u32).range(1024..=4194304)))))
+        .subcommand(target(Command::new("write")
+            .about("Queue base64 input locally; success does not mean remotely applied")
+            .arg(opaque(option("data-base64", "DATA").required(true)))))
+        .subcommand(dimensions(target(Command::new("resize").about("Resize an attachment")), false))
+        .subcommand(target(Command::new("close").about("Cancel attachment transport, not remote workspaces")))
 }
 
 fn workspace_command() -> Command {
@@ -939,6 +1082,27 @@ mod tests {
     }
 
     #[test]
+    fn remote_selection_is_required_per_operation_not_inherited_from_root() {
+        let command = super::command();
+        assert!(!option_arg(&command, "session").is_global_set());
+        for operation in ["describe", "focus-workspace"] {
+            let operation = command_path(&command, &["remote", operation]);
+            assert!(option_arg(operation, "session").is_required_set());
+            assert!(!has_option(operation, "json"));
+        }
+        assert!(super::command()
+            .try_get_matches_from([
+                crate::product::CLI_NAME,
+                "--session",
+                "local",
+                "remote",
+                "describe",
+                "target",
+            ])
+            .is_err());
+    }
+
+    #[test]
     fn every_spec_subcommand_renders_short_and_long_help() {
         let mut paths = Vec::new();
         collect_subcommand_paths(&super::command(), &mut Vec::new(), &mut paths);
@@ -1010,6 +1174,10 @@ mod tests {
     #[test]
     fn spec_marks_runtime_required_options_as_required() {
         for (path, options) in [
+            (
+                &["api", "focus-workspace"][..],
+                &["expected-incarnation"][..],
+            ),
             (&["workspace", "report-metadata"][..], &["source"][..]),
             (&["pane", "neighbor"][..], &["direction"][..]),
             (&["pane", "focus"][..], &["direction"][..]),

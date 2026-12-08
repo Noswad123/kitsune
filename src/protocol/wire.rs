@@ -19,6 +19,9 @@ pub const PROTOCOL_VERSION: u32 = 18;
 /// rejected to prevent denial-of-service via oversized length prefixes.
 pub const MAX_FRAME_SIZE: usize = 2 * 1024 * 1024;
 
+/// Structured client-local failure carried by ServerShutdown, not terminal text.
+pub const EMBEDDED_RENDER_LIMIT_REASON: &str = "embedded_frame_too_large";
+
 /// Maximum allowed server-to-client frame payload when Kitty graphics are enabled.
 /// Normal traffic keeps `MAX_FRAME_SIZE`; this larger cap is only for explicit
 /// image payloads that are naturally much larger after base64 encoding.
@@ -59,6 +62,8 @@ pub enum ClientLaunchMode {
     App,
     /// Direct terminal attach client.
     TerminalAttach,
+    /// Full app interaction without sidebar chrome, using the server's keymap.
+    EmbeddedApp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -405,6 +410,19 @@ pub enum ClientMessage {
         /// Replace an existing writable controller for this terminal.
         takeover: bool,
     },
+
+    /// Owner-checked embedded admission; mode and server keybindings are intrinsic.
+    EmbeddedHello {
+        version: u32,
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+        requested_encoding: RenderEncoding,
+        expected_incarnation: String,
+    },
+    /// Ordered consumption barrier and checked release of this source's held keys.
+    InputFence { id: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -680,6 +698,8 @@ pub enum ServerMessage {
         /// Whether the ASCII input source should be active.
         active: bool,
     },
+    /// Only sent in response to InputFence; success means physical release delivery.
+    InputFenceResult { id: String, error: Option<String> },
 }
 
 // ---------------------------------------------------------------------------
@@ -957,6 +977,122 @@ mod tests {
     use ratatui::style::{Color, Modifier};
 
     // ---- Round-trip: ClientMessage ----
+
+    #[test]
+    fn ordinary_hello_payload_bytes_remain_unchanged() {
+        for (mode_tag, launch_mode) in [
+            ClientLaunchMode::App,
+            ClientLaunchMode::TerminalAttach,
+            ClientLaunchMode::EmbeddedApp,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (encoding_tag, requested_encoding) in
+                [RenderEncoding::SemanticFrame, RenderEncoding::TerminalAnsi]
+                    .into_iter()
+                    .enumerate()
+            {
+                for keybindings in [
+                    ClientKeybindings::Server,
+                    ClientKeybindings::Local {
+                        keys_toml: "keys".into(),
+                    },
+                ] {
+                    let mut golden = vec![0, 18, 80, 24, 8, 16, encoding_tag as u8];
+                    match &keybindings {
+                        ClientKeybindings::Server => golden.push(0),
+                        ClientKeybindings::Local { .. } => {
+                            golden.extend_from_slice(&[1, 4, b'k', b'e', b'y', b's'])
+                        }
+                    }
+                    golden.push(mode_tag as u8);
+                    let hello = ClientMessage::Hello {
+                        version: 18,
+                        cols: 80,
+                        rows: 24,
+                        cell_width_px: 8,
+                        cell_height_px: 16,
+                        requested_encoding,
+                        keybindings,
+                        launch_mode,
+                    };
+                    assert_eq!(
+                        bincode::serde::encode_to_vec(&hello, bincode::config::standard()).unwrap(),
+                        golden
+                    );
+                    let mut framed = Vec::new();
+                    write_message(&mut framed, &hello).unwrap();
+                    assert_eq!(&framed[..4], &(golden.len() as u32).to_le_bytes());
+                    assert_eq!(&framed[4..], golden);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_hello_tag_ten_roundtrip_requires_owner_field() {
+        let message = ClientMessage::EmbeddedHello {
+            version: PROTOCOL_VERSION,
+            cols: 80,
+            rows: 24,
+            cell_width_px: 8,
+            cell_height_px: 16,
+            requested_encoding: RenderEncoding::TerminalAnsi,
+            expected_incarnation: "owner".into(),
+        };
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &message).unwrap();
+        assert_eq!(
+            &bytes[4..],
+            &[10, 18, 80, 24, 8, 16, 1, 5, b'o', b'w', b'n', b'e', b'r']
+        );
+        assert_eq!(
+            read_message::<_, ClientMessage>(&mut bytes.as_slice(), MAX_FRAME_SIZE).unwrap(),
+            message
+        );
+        let missing_owner = [7, 0, 0, 0, 10, 18, 80, 24, 8, 16, 1];
+        assert!(
+            read_message::<_, ClientMessage>(&mut missing_owner.as_slice(), MAX_FRAME_SIZE)
+                .is_err()
+        );
+        assert!(serde_json::from_value::<ClientMessage>(serde_json::json!({
+            "EmbeddedHello": {"version":18,"cols":80,"rows":24,"cell_width_px":8,
+                "cell_height_px":16,"requested_encoding":"TerminalAnsi"}
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn embedded_launch_roundtrips_and_preserves_existing_launch_tags() {
+        for (tag, launch_mode) in [
+            ClientLaunchMode::App,
+            ClientLaunchMode::TerminalAttach,
+            ClientLaunchMode::EmbeddedApp,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let encoded =
+                bincode::serde::encode_to_vec(launch_mode, bincode::config::standard()).unwrap();
+            assert_eq!(encoded, vec![tag as u8]);
+            let message = ClientMessage::Hello {
+                version: PROTOCOL_VERSION,
+                cols: 80,
+                rows: 24,
+                cell_width_px: 0,
+                cell_height_px: 0,
+                requested_encoding: RenderEncoding::TerminalAnsi,
+                keybindings: ClientKeybindings::Server,
+                launch_mode,
+            };
+            let mut bytes = Vec::new();
+            write_message(&mut bytes, &message).unwrap();
+            let decoded: ClientMessage =
+                read_message(&mut bytes.as_slice(), MAX_FRAME_SIZE).unwrap();
+            assert_eq!(decoded, message);
+        }
+    }
 
     #[test]
     fn client_hello_roundtrip() {
@@ -1417,6 +1553,41 @@ mod tests {
         let (decoded, _): (ServerMessage, _) =
             bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
         assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn input_fence_is_append_only_without_changing_protocol_18_payloads() {
+        assert_eq!(PROTOCOL_VERSION, 18);
+        let config = bincode::config::standard();
+        assert_eq!(
+            bincode::serde::encode_to_vec(ClientMessage::Detach, config).unwrap(),
+            vec![4]
+        );
+        assert_eq!(
+            bincode::serde::encode_to_vec(
+                ServerMessage::PrefixInputSource { active: true },
+                config
+            )
+            .unwrap(),
+            vec![11, 1]
+        );
+        let request = ClientMessage::InputFence { id: "f".into() };
+        let encoded = bincode::serde::encode_to_vec(&request, config).unwrap();
+        assert_eq!(encoded, vec![11, 1, b'f']);
+        let (decoded, _): (ClientMessage, _) =
+            bincode::serde::decode_from_slice(&encoded, config).unwrap();
+        assert_eq!(decoded, request);
+        for error in [None, Some("release failed".to_owned())] {
+            let result = ServerMessage::InputFenceResult {
+                id: "f".into(),
+                error,
+            };
+            let encoded = bincode::serde::encode_to_vec(&result, config).unwrap();
+            assert_eq!(encoded[0], 12);
+            let (decoded, _): (ServerMessage, _) =
+                bincode::serde::decode_from_slice(&encoded, config).unwrap();
+            assert_eq!(decoded, result);
+        }
     }
 
     #[test]

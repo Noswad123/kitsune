@@ -94,7 +94,14 @@ impl BlitEncoder {
         let prof_started = crate::render_prof::timer();
         let mut bytes = Vec::new();
         let mut next_last_visible_cursor = self.last_visible_cursor;
-        let mut next_last_cursor_shape = self.last_cursor_shape;
+        // A replay chain may start here after every preceding frame was dropped.
+        // Force DECSCUSR even for the default shape; cached equality is not proof
+        // that a fresh consumer has received the current cursor state.
+        let mut next_last_cursor_shape = if full {
+            u8::MAX
+        } else {
+            self.last_cursor_shape
+        };
         blit_frame_to_with_cursor_memory_and_clear_policy(
             &mut bytes,
             frame,
@@ -617,9 +624,11 @@ fn write_ime_anchor_cursor_state(writer: &mut impl Write, cursor: HostCursorStat
 }
 
 fn write_all_cells(writer: &mut impl Write, frame: &FrameData) {
+    let mut last_sgr = String::new();
     let mut active_hyperlink = None;
     for row in 0..frame.height {
         let mut to_skip = 0usize;
+        let mut next_inline_col = None;
         for col in 0..frame.width {
             if to_skip > 0 {
                 to_skip -= 1;
@@ -630,24 +639,24 @@ fn write_all_cells(writer: &mut impl Write, frame: &FrameData) {
             let cell = &frame.cells[idx];
 
             if cell.skip {
+                next_inline_col = None;
                 continue;
             }
 
-            // Move cursor to position (1-based).
-            let _ = write!(writer, "\x1b[{};{}H", row + 1, col + 1);
-
-            // Set style.
-            let sgr = build_sgr(cell.fg, cell.bg, cell.modifier);
-            let _ = writer.write_all(sgr.as_bytes());
-
-            write_hyperlink_if_changed(
+            // Only printable single-byte cells have predictable inline advance.
+            // Anchor both sides of Unicode/skip gaps and every row explicitly;
+            // this also cancels pending autowrap in a fresh consumer.
+            let inline_safe =
+                cell.symbol.len() == 1 && matches!(cell.symbol.as_bytes()[0], b' '..=b'~');
+            write_cell(
                 writer,
+                (next_inline_col != Some(col) || !inline_safe).then_some((col, row)),
+                cell,
+                &mut last_sgr,
                 &mut active_hyperlink,
-                cell_hyperlink_uri(frame, cell),
+                frame,
             );
-
-            // Write the symbol.
-            let _ = writer.write_all(cell.symbol.as_bytes());
+            next_inline_col = inline_safe.then_some(col.saturating_add(1));
             to_skip = cell_width(cell).saturating_sub(1);
         }
     }
@@ -1519,6 +1528,287 @@ mod tests {
 
         assert!(!output.contains("\x1b[2J"));
         assert!(output.bytes().filter(|byte| *byte == b'A').count() >= 6);
+    }
+
+    #[test]
+    fn full_repaint_replays_independently_into_fresh_ghostty_consumer() {
+        for shape in [0, 2, 5] {
+            for visibility in [Some(false), Some(true), None] {
+                let mut previous = make_frame(4, 3, vec![make_cell("P", 2, 1, 1); 12]);
+                previous.cursor = Some(CursorState {
+                    x: 1,
+                    y: 1,
+                    visible: true,
+                    shape,
+                });
+                let mut encoder = BlitEncoder::new();
+                let first = encoder.encode(&previous, false);
+                let mut continuous = crate::ghostty::Terminal::new(4, 3, 0).unwrap();
+                continuous.write(&first.bytes);
+                encoder.commit(previous, first);
+
+                // Include a geometry change, styles, links, and an unchanged
+                // cursor shape that previously disappeared from full records.
+                let mut current = make_frame(3, 2, vec![make_cell("R", 4, 3, 1); 6]);
+                current.hyperlinks = vec!["https://example.invalid/replay".into()];
+                current.cells[0].hyperlink = Some(0);
+                current.cursor = visibility.map(|visible| CursorState {
+                    x: 1,
+                    y: 0,
+                    visible,
+                    shape,
+                });
+                continuous.resize(3, 2, 0, 0).unwrap();
+                let resized = encoder.encode(&current, false);
+                assert!(resized.full);
+                continuous.write(&resized.bytes);
+                encoder.commit(current.clone(), resized);
+
+                // Same-geometry recovery uses repaint=true; no prior frame is
+                // needed by the new consumer (geometry comes from the record).
+                let recovery = encoder.encode(&current, true);
+                assert!(recovery.full);
+                let mut fresh = crate::ghostty::Terminal::new(3, 2, 0).unwrap();
+                fresh.write(&recovery.bytes);
+                continuous.write(&recovery.bytes);
+                assert_eq!(
+                    fresh.read_ansi_screen((0, 0), (2, 1), true, false).unwrap(),
+                    continuous
+                        .read_ansi_screen((0, 0), (2, 1), true, false)
+                        .unwrap()
+                );
+                for y in 0..2 {
+                    for x in 0..3 {
+                        assert_eq!(
+                            fresh.screen_cell(x, y).unwrap(),
+                            continuous.screen_cell(x, y).unwrap()
+                        );
+                        assert_eq!(
+                            fresh.viewport_hyperlink_uri(x, y).unwrap(),
+                            continuous.viewport_hyperlink_uri(x, y).unwrap()
+                        );
+                    }
+                }
+                let mut a = crate::ghostty::RenderState::new().unwrap();
+                let mut b = crate::ghostty::RenderState::new().unwrap();
+                a.update(&fresh).unwrap();
+                b.update(&continuous).unwrap();
+                assert_eq!(a.cursor_visible().unwrap(), visibility == Some(true));
+                assert_eq!(a.cursor_visible().unwrap(), b.cursor_visible().unwrap());
+                assert_eq!(
+                    a.cursor_visual_style().unwrap(),
+                    b.cursor_visual_style().unwrap()
+                );
+                assert_eq!(a.cursor_blinking().unwrap(), b.cursor_blinking().unwrap());
+                assert_eq!(a.cursor_viewport().unwrap(), b.cursor_viewport().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_alternating_rgb_full_paint_exceeds_existing_wire_limits() {
+        use crate::remote::attachment_protocol as attachment;
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        let cells = (0..512 * 256)
+            .map(|index| {
+                make_cell(
+                    "X",
+                    if index % 2 == 0 {
+                        0x02_01_02_03
+                    } else {
+                        0x02_04_05_06
+                    },
+                    0,
+                    0,
+                )
+            })
+            .collect();
+        let frame = make_frame(512, 256, cells);
+        let encoded = BlitEncoder::new().encode(&frame, false);
+        assert!(encoded.full);
+        assert!(encoded.bytes.len() > attachment::MAX_FRAME_BYTES);
+        let mut private = Vec::new();
+        crate::protocol::write_message(
+            &mut private,
+            &crate::protocol::ServerMessage::Terminal(crate::protocol::TerminalFrame {
+                seq: 1,
+                width: 512,
+                height: 256,
+                full: true,
+                bytes: encoded.bytes.clone(),
+            }),
+        )
+        .unwrap();
+        assert!(private.len() - 4 > crate::protocol::MAX_FRAME_SIZE);
+        assert!(matches!(
+            crate::protocol::read_message::<_, crate::protocol::ServerMessage>(
+                &mut private.as_slice(),
+                crate::protocol::MAX_FRAME_SIZE
+            ),
+            Err(crate::protocol::FramingError::Oversized { .. })
+        ));
+        // Neither the decoded frame cap nor the line cap may be raised to fit
+        // this content. Geometry alone cannot promise representable output.
+        let record = attachment::OutputRecord {
+            version: attachment::VERSION,
+            message: attachment::OutputMessage::Frame {
+                seq: 1,
+                cols: 512,
+                rows: 256,
+                full: true,
+                data_base64: STANDARD.encode(encoded.bytes),
+            },
+        };
+        assert!(attachment::encode_output(&record).is_err());
+    }
+
+    #[test]
+    fn max_geometry_full_paint_fits_wire_limits_and_replays_rgb_styles_and_unicode() {
+        use crate::remote::attachment_protocol as attachment;
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        const COLS: u16 = 512;
+        const ROWS: u16 = 256;
+        for mixed in [false, true] {
+            let mut frame = make_frame(
+                COLS,
+                ROWS,
+                vec![make_cell("A", 0, 0, 0); usize::from(COLS) * usize::from(ROWS)],
+            );
+            if mixed {
+                frame.hyperlinks = vec!["https://example.invalid/full-repaint".into()];
+                frame.cursor = Some(CursorState {
+                    x: 321,
+                    y: 128,
+                    visible: true,
+                    shape: 5,
+                });
+                for row in 0..ROWS {
+                    let start = usize::from(row) * usize::from(COLS);
+                    for col in 0..COLS {
+                        let cell = &mut frame.cells[start + usize::from(col)];
+                        cell.fg = 0x02_00_00_00
+                            | (u32::from(row) << 16)
+                            | (u32::from(col / 64) << 8)
+                            | 0x7f;
+                        cell.bg = 0x02_10_20_30;
+                        cell.modifier = if col < 256 { 1 } else { 0 };
+                    }
+                    frame.cells[start].hyperlink = Some(0);
+                    frame.cells[start + 4].symbol = WIDE_GRAPHEME.into();
+                    frame.cells[start + 5].skip = true;
+                    frame.cells[start + 7].symbol = "e\u{301}".into();
+                    frame.cells[start + 20].skip = true;
+                }
+            }
+            let encoded = BlitEncoder::new().encode(&frame, false);
+            assert!(encoded.full);
+            assert!(encoded.bytes.len() <= attachment::MAX_FRAME_BYTES);
+            let message =
+                crate::protocol::ServerMessage::Terminal(crate::protocol::TerminalFrame {
+                    seq: 1,
+                    width: COLS,
+                    height: ROWS,
+                    full: true,
+                    bytes: encoded.bytes.clone(),
+                });
+            let mut private = Vec::new();
+            crate::protocol::write_message(&mut private, &message).unwrap();
+            assert!(
+                private.len() - 4 <= crate::protocol::MAX_FRAME_SIZE,
+                "actual private payload is {} bytes",
+                private.len() - 4
+            );
+            let decoded: crate::protocol::ServerMessage = crate::protocol::read_message(
+                &mut private.as_slice(),
+                crate::protocol::MAX_FRAME_SIZE,
+            )
+            .unwrap();
+            assert_eq!(decoded, message);
+            let record = attachment::OutputRecord {
+                version: attachment::VERSION,
+                message: attachment::OutputMessage::Frame {
+                    seq: 1,
+                    cols: COLS,
+                    rows: ROWS,
+                    full: true,
+                    data_base64: STANDARD.encode(&encoded.bytes),
+                },
+            };
+            let json = attachment::encode_output(&record).unwrap();
+            assert!(json.len() <= attachment::MAX_LINE_BYTES && json.len() <= 4 * 1024 * 1024);
+            assert_eq!(attachment::decode_output(&json).unwrap(), record);
+
+            // Deliberately unbatched reference: every written cell is anchored,
+            // so a bad inline-advance optimization cannot validate itself.
+            let mut reference = Vec::new();
+            let mut sgr = String::new();
+            let mut link = None;
+            for row in 0..ROWS {
+                let mut skip = 0;
+                for col in 0..COLS {
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    let cell =
+                        &frame.cells[usize::from(row) * usize::from(COLS) + usize::from(col)];
+                    write_cell(
+                        &mut reference,
+                        Some((col, row)),
+                        cell,
+                        &mut sgr,
+                        &mut link,
+                        &frame,
+                    );
+                    if !cell.skip {
+                        skip = cell_width(cell).saturating_sub(1);
+                    }
+                }
+            }
+            close_hyperlink(&mut reference, &mut link);
+            reference.extend_from_slice(b"\x1b[0m");
+            let mut last_visible = None;
+            let mut last_shape = u8::MAX;
+            let cursor = resolve_host_cursor_state(&frame, &mut last_visible);
+            write_host_cursor_state(&mut reference, cursor, &mut last_shape);
+            let mut fresh = crate::ghostty::Terminal::new(COLS, ROWS, 0).unwrap();
+            let mut expected = crate::ghostty::Terminal::new(COLS, ROWS, 0).unwrap();
+            fresh.write(&encoded.bytes);
+            expected.write(&reference);
+            assert_eq!(
+                fresh
+                    .read_ansi_screen((0, 0), (COLS - 1, u32::from(ROWS - 1)), true, false)
+                    .unwrap(),
+                expected
+                    .read_ansi_screen((0, 0), (COLS - 1, u32::from(ROWS - 1)), true, false)
+                    .unwrap()
+            );
+            for row in 0..u32::from(ROWS) {
+                for col in [0, 4, 5, 6, 7, 8, 19, 20, 21, COLS - 1] {
+                    assert_eq!(
+                        fresh.screen_cell(col, row).unwrap(),
+                        expected.screen_cell(col, row).unwrap()
+                    );
+                    assert_eq!(
+                        fresh.viewport_hyperlink_uri(col, row).unwrap(),
+                        expected.viewport_hyperlink_uri(col, row).unwrap()
+                    );
+                }
+            }
+            let mut a = crate::ghostty::RenderState::new().unwrap();
+            let mut b = crate::ghostty::RenderState::new().unwrap();
+            a.update(&fresh).unwrap();
+            b.update(&expected).unwrap();
+            assert_eq!(a.cursor_viewport().unwrap(), b.cursor_viewport().unwrap());
+            assert_eq!(a.cursor_visible().unwrap(), b.cursor_visible().unwrap());
+            assert_eq!(
+                a.cursor_visual_style().unwrap(),
+                b.cursor_visual_style().unwrap()
+            );
+            assert_eq!(a.cursor_blinking().unwrap(), b.cursor_blinking().unwrap());
+        }
     }
 
     #[test]

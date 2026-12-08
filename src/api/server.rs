@@ -67,6 +67,7 @@ pub fn start_server(
         Some(ServerCapabilities {
             live_handoff: crate::platform::capabilities().live_handoff,
             detached_server_daemon: crate::platform::current_process_is_detached_server_daemon(),
+            embedded_app: true,
         }),
     )
 }
@@ -327,6 +328,20 @@ fn handle_request(
 
 fn api_method_name(method: &Method) -> &'static str {
     match method {
+        Method::AttachmentOpen(_) => "attachment.open",
+        Method::AttachmentConnect(_) => "attachment.connect",
+        Method::AttachmentInventory(_) => "attachment.inventory",
+        Method::AttachmentRefresh(_) => "attachment.refresh",
+        Method::AttachmentFocus(_) => "attachment.focus",
+        Method::AttachmentFocusStatus(_) => "attachment.focus_status",
+        Method::AttachmentPaste(_) => "attachment.paste",
+        Method::AttachmentReleaseInput(_) => "attachment.release_input",
+        Method::AttachmentList(_) => "attachment.list",
+        Method::AttachmentInspect(_) => "attachment.inspect",
+        Method::AttachmentRead(_) => "attachment.read",
+        Method::AttachmentWrite(_) => "attachment.write",
+        Method::AttachmentResize(_) => "attachment.resize",
+        Method::AttachmentClose(_) => "attachment.close",
         Method::Ping(_) => "ping",
         Method::ServerStop(_) => "server.stop",
         Method::ServerLiveHandoff(_) => "server.live_handoff",
@@ -337,6 +352,8 @@ fn api_method_name(method: &Method) -> &'static str {
         Method::ClientWindowTitleSet(_) => "client.window_title.set",
         Method::ClientWindowTitleClear(_) => "client.window_title.clear",
         Method::SessionSnapshot(_) => "session.snapshot",
+        Method::RuntimeDescribe(_) => "runtime.describe",
+        Method::RuntimeFocusWorkspace(_) => "runtime.focus_workspace",
         Method::TerminalInspect(_) => "terminal.inspect",
         Method::TerminalFocus(_) => "terminal.focus",
         Method::ViewOpen(_) => "integration.view.open",
@@ -926,13 +943,23 @@ mod tests {
             Some(ServerCapabilities {
                 live_handoff: true,
                 detached_server_daemon: true,
+                embedded_app: true,
             }),
             None,
         );
 
         let parsed: SuccessResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(parsed.id, "req_1");
-        assert!(matches!(parsed.result, ResponseResult::Pong { .. }));
+        assert!(matches!(
+            parsed.result,
+            ResponseResult::Pong {
+                capabilities: Some(ServerCapabilities {
+                    embedded_app: true,
+                    ..
+                }),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1474,5 +1501,61 @@ mod pane_graphics_request_tests {
         let encoded = r#"{"id":"duplicate","method":"ping","method":"pane.graphics.stream","params":{"pane_id":"pane_1"}}"#;
 
         assert!(serde_json::from_str::<Request>(encoded).is_err());
+    }
+}
+
+#[cfg(test)]
+mod attachment_request_tests {
+    use super::*;
+
+    #[test]
+    fn neutral_attachment_catalog_and_bootstrap_classifications() {
+        let common = serde_json::json!({"attachment_id":"opaque", "generation":7});
+        for (name, params) in [
+            (
+                "attachment.connect",
+                serde_json::json!({"target":"fixture", "session":"remote", "cols":80, "rows":24}),
+            ),
+            ("attachment.inventory", common.clone()),
+            ("attachment.refresh", common.clone()),
+            (
+                "attachment.focus",
+                serde_json::json!({"target":common, "expected_incarnation":"owner", "workspace_id":"exact"}),
+            ),
+            (
+                "attachment.focus_status",
+                serde_json::json!({"target":common, "operation_id":"op"}),
+            ),
+            (
+                "attachment.paste",
+                serde_json::json!({"target":common, "text":"ctrl+/"}),
+            ),
+            ("attachment.release_input", common.clone()),
+            (
+                "attachment.open",
+                serde_json::json!({"target":"fixture", "session":"remote", "expected_incarnation":"owner", "cols":80, "rows":24}),
+            ),
+            ("attachment.list", serde_json::json!({})),
+            ("attachment.inspect", common.clone()),
+            ("attachment.read", common.clone()),
+            (
+                "attachment.write",
+                serde_json::json!({"attachment_id":"opaque", "generation":7, "data_base64":"eA=="}),
+            ),
+            (
+                "attachment.resize",
+                serde_json::json!({"attachment_id":"opaque", "generation":7, "cols":80, "rows":24}),
+            ),
+            ("attachment.close", common),
+        ] {
+            let request: Request = serde_json::from_value(
+                serde_json::json!({"id":"attachment", "method":name, "params":params}),
+            )
+            .unwrap();
+            assert_eq!(api_method_name(&request.method), name);
+            assert!(crate::api::request_skips_default_workspace(&request));
+            assert!(!crate::api::request_changes_ui(&request));
+            assert!(crate::api::schema::retired_request_response(&request).is_none());
+        }
     }
 }

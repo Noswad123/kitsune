@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 mod agent_view;
 mod agents;
 mod annotations;
+mod attachments;
 mod command_submission;
 mod env;
 mod integration_views;
@@ -18,6 +19,11 @@ mod ownership_tests;
 mod pane_graphics;
 mod panes;
 mod responses;
+mod runtime_control;
+#[cfg(test)]
+mod runtime_control_constructor_tests;
+#[cfg(test)]
+mod runtime_control_tests;
 mod session;
 mod tabs;
 mod terminal_navigation;
@@ -619,6 +625,26 @@ impl App {
                 );
             }
             Method::SessionSnapshot(_) => return self.handle_session_snapshot(request.id),
+            method @ (Method::AttachmentOpen(_)
+            | Method::AttachmentConnect(_)
+            | Method::AttachmentInventory(_)
+            | Method::AttachmentRefresh(_)
+            | Method::AttachmentFocus(_)
+            | Method::AttachmentFocusStatus(_)
+            | Method::AttachmentPaste(_)
+            | Method::AttachmentReleaseInput(_)
+            | Method::AttachmentList(_)
+            | Method::AttachmentInspect(_)
+            | Method::AttachmentRead(_)
+            | Method::AttachmentWrite(_)
+            | Method::AttachmentResize(_)
+            | Method::AttachmentClose(_)) => {
+                return self.handle_attachment_request(request.id, method)
+            }
+            Method::RuntimeDescribe(_) => return self.handle_runtime_describe(request.id),
+            Method::RuntimeFocusWorkspace(params) => {
+                return self.handle_runtime_focus_workspace(request.id, params)
+            }
             Method::TerminalInspect(params) => {
                 return self.handle_terminal_inspect(request.id, params)
             }

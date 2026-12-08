@@ -74,6 +74,9 @@ pub(super) fn modal_action_from_buttons<A: Copy>(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GlobalMenuAction {
+    ConnectMachine,
+    DisconnectMachine,
+    LocalContent,
     Detach,
     WhatsNew,
     Keybinds,
@@ -82,12 +85,18 @@ pub(crate) enum GlobalMenuAction {
 }
 
 pub(super) fn global_menu_actions(state: &AppState) -> Vec<GlobalMenuAction> {
-    let mut actions = vec![
-        GlobalMenuAction::Settings,
-        GlobalMenuAction::Keybinds,
-        GlobalMenuAction::ReloadConfig,
-    ];
-    if state.latest_release_notes_available {
+    let mut actions = vec![GlobalMenuAction::Keybinds, GlobalMenuAction::ReloadConfig];
+    if !state.managed_active() {
+        actions.insert(0, GlobalMenuAction::Settings);
+    }
+    if !state.embedded_app {
+        actions.push(GlobalMenuAction::ConnectMachine);
+        if state.managed_active() {
+            actions.push(GlobalMenuAction::DisconnectMachine);
+            actions.push(GlobalMenuAction::LocalContent);
+        }
+    }
+    if state.latest_release_notes_available && !state.managed_active() {
         actions.push(GlobalMenuAction::WhatsNew);
     }
     actions.push(GlobalMenuAction::Detach);
@@ -130,6 +139,25 @@ pub(super) fn request_detach(state: &mut AppState) {
 
 pub(super) fn apply_global_menu_action(state: &mut AppState, action: GlobalMenuAction) {
     match action {
+        GlobalMenuAction::ConnectMachine => {
+            leave_modal(state);
+            state.open_connect_dialog();
+        }
+        GlobalMenuAction::DisconnectMachine => {
+            state.managed_view.request_disconnect = true;
+            leave_modal(state);
+        }
+        GlobalMenuAction::LocalContent => {
+            state.managed_view.request_focus =
+                Some(crate::ui::sidebar::machines::WorkspaceIntent {
+                    target: crate::ui::sidebar::machines::WorkspaceRef {
+                        runtime: crate::ui::sidebar::machines::RuntimeId::Local,
+                        workspace: String::new(),
+                    },
+                    generation: 0,
+                });
+            leave_modal(state);
+        }
         GlobalMenuAction::Detach => {
             leave_modal(state);
             request_detach(state);

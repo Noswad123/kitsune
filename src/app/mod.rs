@@ -15,6 +15,7 @@ mod creation;
 mod git_refresh;
 mod ids;
 mod input;
+pub(crate) mod managed_view;
 mod popup;
 mod runtime;
 mod runtime_mutations;
@@ -90,6 +91,10 @@ impl PaneClickState {
 }
 
 pub struct App {
+    /// Drop first: cancel/join transports before local state and terminal runtime teardown.
+    pub(crate) attachments: crate::remote::attachments::Manager,
+    pub(crate) managed_input: input::managed::ManagedInputState,
+    pub(crate) managed_terminals: Vec<managed_view::ManagedTerminal>,
     pub state: AppState,
     pub(crate) terminal_runtimes: crate::terminal::TerminalRuntimeRegistry,
     pub event_tx: mpsc::Sender<AppEvent>,
@@ -98,7 +103,7 @@ pub struct App {
     pub(crate) event_hub: crate::api::EventHub,
     pub(crate) last_focus: Option<(usize, crate::layout::PaneId)>,
     pub(crate) no_session: bool,
-    pub(crate) input_rx: Option<mpsc::Receiver<crate::raw_input::RawInputEvent>>,
+    pub(crate) input_rx: Option<mpsc::Receiver<crate::raw_input::RawInputEnvelope>>,
     pub(crate) last_terminal_size: Option<(u16, u16)>,
     pub(crate) config_diagnostic_deadline: Option<Instant>,
     pub(crate) toast_deadline: Option<Instant>,
@@ -130,6 +135,8 @@ pub struct App {
     pub(crate) last_render_at: Option<Instant>,
     pub(crate) pressed_terminal_keys:
         HashMap<(InputSourceId, crossterm::event::KeyCode), PressedTerminalKey>,
+    /// Accepted keyups still need a physical FIFO barrier at the next source fence.
+    pub(crate) terminal_input_obligations: HashMap<InputSourceId, TerminalInputObligation>,
     pub(crate) suppressed_repeat_keys: HashSet<(InputSourceId, crossterm::event::KeyCode)>,
     pub render_notify: Arc<Notify>,
     pub render_dirty: Arc<AtomicBool>,
@@ -151,7 +158,7 @@ pub(crate) enum LoopEvent {
     Timer,
     Internal(AppEvent),
     Api(Box<crate::api::ApiRequestMessage>),
-    RawInput(crate::raw_input::RawInputEvent),
+    RawInput(crate::raw_input::RawInputEnvelope),
     InputClosed,
     RenderRequested,
 }
@@ -176,8 +183,8 @@ impl Drop for SyncOutputGuard {
 }
 
 async fn recv_raw_input_or_pending(
-    input_rx: Option<&mut mpsc::Receiver<crate::raw_input::RawInputEvent>>,
-) -> Option<crate::raw_input::RawInputEvent> {
+    input_rx: Option<&mut mpsc::Receiver<crate::raw_input::RawInputEnvelope>>,
+) -> Option<crate::raw_input::RawInputEnvelope> {
     match input_rx {
         Some(rx) => rx.recv().await,
         None => pending().await,
@@ -201,6 +208,14 @@ pub(crate) struct PressedTerminalKey {
     target: TerminalInputTarget,
     key: crate::input::TerminalKey,
 }
+
+#[derive(Default)]
+pub(crate) struct TerminalInputObligation {
+    touched: HashSet<crate::terminal::TerminalId>,
+    failed: bool,
+}
+
+pub(crate) const MAX_SOURCE_TERMINAL_INPUT: usize = 512;
 
 pub(crate) type InputSourceId = u64;
 const LOCAL_INPUT_SOURCE: InputSourceId = 0;
@@ -491,6 +506,10 @@ impl App {
         let (theme_palette, theme_name) = resolve_effective_theme(&theme_runtime, None);
 
         let mut state = AppState {
+            runtime_incarnation: uuid::Uuid::new_v4().to_string(),
+            embedded_attachment_available: false,
+            runtime_session: crate::session::active_name()
+                .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.into()),
             external_agent_management: crate::config::external_agent_management(),
             annotations: crate::annotations::AnnotationState::new(
                 config.annotations.sources.clone(),
@@ -550,6 +569,9 @@ impl App {
             navigate_help_visible: false,
             copy_mode: None,
             workspace_scroll: 0,
+            machine_inventories: Vec::new(),
+            managed_view: Default::default(),
+            machine_presentation: Default::default(),
             agent_panel_scroll: 0,
             integration_views: crate::integration_views::IntegrationViewsState::new(
                 config.integrations.sources.clone(),
@@ -570,6 +592,7 @@ impl App {
                 layout: state::ViewLayout::Desktop,
                 sidebar_rect: Rect::default(),
                 workspace_card_areas: Vec::new(),
+                machine_geometry: Default::default(),
                 tab_bar_rect: Rect::default(),
                 tab_hit_areas: Vec::new(),
                 tab_scroll_left_hit_area: Rect::default(),
@@ -602,6 +625,7 @@ impl App {
             mobile_width_threshold: config.ui.mobile_width_threshold,
             sidebar_width_source,
             sidebar_width_auto: false,
+            embedded_app: false,
             sidebar_collapsed: config.ui.sidebar_start_collapsed,
             sidebar_collapsed_mode: config.ui.sidebar_collapsed_mode,
             agent_panel_sort,
@@ -679,10 +703,16 @@ impl App {
         });
 
         Self {
+            managed_input: Default::default(),
+            managed_terminals: Vec::new(),
             config_diagnostic_deadline: None,
             toast_deadline: None,
             copy_feedback_deadline: None,
             last_api_notification_at: None,
+            attachments: crate::remote::attachments::Manager::new(
+                state.runtime_incarnation.clone(),
+                render_notify.clone(),
+            ),
             state,
             terminal_runtimes: restored_terminal_runtimes,
             event_tx,
@@ -712,6 +742,7 @@ impl App {
             persist_pane_history: config.experimental.pane_history,
             last_render_at: None,
             pressed_terminal_keys: HashMap::new(),
+            terminal_input_obligations: HashMap::new(),
             suppressed_repeat_keys: HashSet::new(),
             api_rx,
             event_hub,
@@ -842,13 +873,14 @@ impl App {
 
     pub async fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         if self.input_rx.is_none() {
-            self.input_rx = Some(crate::raw_input::spawn_input_reader());
+            self.input_rx = Some(crate::raw_input::spawn_input_envelope_reader());
         }
         self.query_host_terminal_theme();
 
         let mut needs_render = true;
         let mut host_mouse_capture_active = self.state.mouse_capture;
         let mut host_keyboard_report_all_active = false;
+        let mut rendered_managed_content = false;
 
         while !self.state.should_quit {
             self.reap_finished_custom_commands();
@@ -872,7 +904,10 @@ impl App {
                 needs_render = true;
             }
 
-            self.sync_focus_events();
+            if !self.state.managed_active() {
+                self.sync_focus_events();
+            }
+            self.process_managed_requests(LOCAL_INPUT_SOURCE);
             self.sync_session_save_schedule();
 
             let now = Instant::now();
@@ -977,8 +1012,15 @@ impl App {
             self.sync_host_mouse_capture(&mut host_mouse_capture_active)?;
             self.sync_host_keyboard_report_all(&mut host_keyboard_report_all_active)?;
 
+            needs_render |= self.consume_attachment_changes();
             if needs_render && self.can_render_now(now) {
+                // Clear producer work before snapshots, never after preparation.
                 self.render_dirty.swap(false, Ordering::AcqRel);
+                self.prepare_managed_view(true);
+                let managed_content = self.state.managed_active();
+                if managed_content != rendered_managed_content {
+                    self.request_repaint();
+                }
                 let _sync_output = SyncOutputGuard::begin()?;
                 if self.full_redraw_pending {
                     for cell in &mut terminal.current_buffer_mut().content {
@@ -1011,11 +1053,14 @@ impl App {
                     );
                 })?;
                 self.state.commit_integration_views_render();
+                self.state.commit_managed_render();
+                // Managed content must delete existing host graphics, not just skip painting.
                 crate::kitty_graphics::paint_local_pane_graphics(
                     &self.state,
                     &self.terminal_runtimes,
                     cell_size,
                 )?;
+                rendered_managed_content = managed_content;
                 self.last_render_at = Some(now);
                 needs_render = false;
                 continue;
@@ -1079,7 +1124,7 @@ impl App {
     }
 
     fn sync_host_keyboard_report_all(&self, active: &mut bool) -> io::Result<()> {
-        let desired = self.host_keyboard_report_all_requested();
+        let desired = self.presentation_keyboard_report_all_requested();
         if desired == *active {
             return Ok(());
         }
@@ -1089,9 +1134,7 @@ impl App {
     }
 
     fn sync_host_mouse_capture(&self, active: &mut bool) -> io::Result<()> {
-        let desired = self
-            .state
-            .should_capture_host_mouse_from(&self.terminal_runtimes);
+        let desired = self.presentation_mouse_capture_requested();
         if desired == *active {
             return Ok(());
         }
@@ -1472,16 +1515,70 @@ impl App {
         events: Vec<crate::raw_input::RawInputEvent>,
         apply_host_terminal_theme: bool,
     ) {
-        for event in events {
+        self.route_client_envelopes_from(
+            source_id,
+            events
+                .into_iter()
+                .map(|event| crate::raw_input::RawInputEnvelope { event, bytes: None })
+                .collect(),
+            apply_host_terminal_theme,
+        );
+    }
+
+    pub(crate) fn route_client_envelopes_from(
+        &mut self,
+        source_id: InputSourceId,
+        events: Vec<crate::raw_input::RawInputEnvelope>,
+        apply_host_terminal_theme: bool,
+    ) {
+        if !self.state.managed_active() {
+            self.state.managed_view.source = source_id;
+        }
+        for envelope in events {
+            if self
+                .terminal_input_obligations
+                .get(&source_id)
+                .is_some_and(|input| input.failed)
+            {
+                tracing::warn!(
+                    source_id,
+                    "input source blocked after ownership limit failure"
+                );
+                break;
+            }
+            let event = envelope.event;
+            if self.route_managed_input(source_id, &event, envelope.bytes.as_deref()) {
+                continue;
+            }
+            if self.state.managed_active()
+                && source_id != self.state.managed_view.source
+                && !matches!(
+                    event,
+                    crate::raw_input::RawInputEvent::HostDefaultColor { .. }
+                        | crate::raw_input::RawInputEvent::HostPaletteColors { .. }
+                        | crate::raw_input::RawInputEvent::HostColorSchemeChanged(_)
+                )
+            {
+                continue;
+            }
+            if self.handle_outer_dialog_input(source_id, &event) {
+                continue;
+            }
+            if let crate::raw_input::RawInputEvent::Key(key) = &event {
+                if !self.admit_terminal_source_key(source_id, *key) {
+                    continue;
+                }
+            }
             let previous_mode = self.state.mode;
             if previous_mode == Mode::IntegrationInspector {
                 self.suspend_inspector_terminal_keys_headless();
                 match &event {
                     crate::raw_input::RawInputEvent::Key(key) => {
                         let id = pressed_key_identity(source_id, key);
-                        self.pressed_terminal_keys.remove(&id);
                         if key.kind != crossterm::event::KeyEventKind::Release {
-                            self.suppressed_repeat_keys.insert(id);
+                            if !key.is_text_commit {
+                                self.suppressed_repeat_keys.insert(id);
+                            }
                             self.handle_integration_inspector_key(key.as_key_event());
                         } else {
                             self.suppressed_repeat_keys.remove(&id);
@@ -1502,6 +1599,26 @@ impl App {
                     let pressed_key_id = pressed_key_identity(source_id, &key);
                     match key.kind {
                         crossterm::event::KeyEventKind::Press => {
+                            if !key.is_text_commit {
+                                if let Some(pressed) =
+                                    self.pressed_terminal_keys.get(&pressed_key_id).cloned()
+                                {
+                                    // A new press may choose a different pane. Release the
+                                    // previous owner first; Full must not overwrite it.
+                                    let release = pressed
+                                        .key
+                                        .with_kind(crossterm::event::KeyEventKind::Release);
+                                    if !self.forward_owned_terminal_key_headless(
+                                        source_id,
+                                        &pressed.target,
+                                        release,
+                                    ) {
+                                        tracing::warn!(source_id, "new press rejected while previous key release is unresolved");
+                                        continue;
+                                    }
+                                    self.pressed_terminal_keys.remove(&pressed_key_id);
+                                }
+                            }
                             if self.state.popup_pane.is_some() || self.state.mode == Mode::Terminal
                             {
                                 self.suppressed_repeat_keys.remove(&pressed_key_id);
@@ -1514,12 +1631,11 @@ impl App {
                                             PressedTerminalKey { target, key },
                                         );
                                     }
-                                } else {
-                                    self.pressed_terminal_keys.remove(&pressed_key_id);
                                 }
                             } else {
-                                self.pressed_terminal_keys.remove(&pressed_key_id);
-                                self.suppressed_repeat_keys.insert(pressed_key_id);
+                                if !key.is_text_commit {
+                                    self.suppressed_repeat_keys.insert(pressed_key_id);
+                                }
                                 self.handle_non_terminal_key_headless(key);
                             }
                         }
@@ -1527,25 +1643,41 @@ impl App {
                             if let Some(pressed) =
                                 self.pressed_terminal_keys.get(&pressed_key_id).cloned()
                             {
-                                if !self
-                                    .forward_terminal_key_to_target_headless(&pressed.target, key)
-                                {
-                                    self.pressed_terminal_keys.remove(&pressed_key_id);
+                                if !self.suppressed_repeat_keys.contains(&pressed_key_id) {
+                                    let _ = self.forward_owned_terminal_key_headless(
+                                        source_id,
+                                        &pressed.target,
+                                        key,
+                                    );
                                 }
                             } else if (self.state.popup_pane.is_some()
                                 || self.state.mode == Mode::Terminal)
                                 && !self.suppressed_repeat_keys.contains(&pressed_key_id)
                             {
-                                let _ = self.handle_terminal_key_headless_from(source_id, key);
+                                if let Some(target) =
+                                    self.handle_terminal_key_headless_from(source_id, key)
+                                {
+                                    if !key.is_text_commit {
+                                        self.pressed_terminal_keys.insert(
+                                            pressed_key_id,
+                                            PressedTerminalKey { target, key },
+                                        );
+                                    }
+                                }
                             }
                         }
                         crossterm::event::KeyEventKind::Release => {
                             self.suppressed_repeat_keys.remove(&pressed_key_id);
                             if let Some(pressed) =
-                                self.pressed_terminal_keys.remove(&pressed_key_id)
+                                self.pressed_terminal_keys.get(&pressed_key_id).cloned()
                             {
-                                let _ = self
-                                    .forward_terminal_key_to_target_headless(&pressed.target, key);
+                                if self.forward_owned_terminal_key_headless(
+                                    source_id,
+                                    &pressed.target,
+                                    key,
+                                ) {
+                                    self.pressed_terminal_keys.remove(&pressed_key_id);
+                                }
                             }
                         }
                     }
@@ -1579,11 +1711,15 @@ impl App {
                     }
                 }
                 crate::raw_input::RawInputEvent::OuterFocusGained => {
-                    self.send_outer_focus_event(crate::ghostty::FocusEvent::Gained);
+                    if !self.state.managed_active() {
+                        self.send_outer_focus_event(crate::ghostty::FocusEvent::Gained);
+                    }
                 }
                 crate::raw_input::RawInputEvent::OuterFocusLost => {
                     self.release_input_source_headless(source_id);
-                    self.send_outer_focus_event(crate::ghostty::FocusEvent::Lost);
+                    if !self.state.managed_active() {
+                        self.send_outer_focus_event(crate::ghostty::FocusEvent::Lost);
+                    }
                 }
                 crate::raw_input::RawInputEvent::HostDefaultColor { kind, color } => {
                     if apply_host_terminal_theme {
@@ -1606,10 +1742,14 @@ impl App {
                 self.suspend_inspector_terminal_keys_headless();
             }
             self.sync_prefix_input_source(previous_mode);
+            self.process_managed_requests(source_id);
         }
     }
 
     pub(crate) fn clear_input_source(&mut self, source_id: InputSourceId) {
+        if self.state.managed_view.source == source_id {
+            self.state.managed_view.presentation.remote_press = None;
+        }
         self.release_input_source_headless(source_id);
     }
 

@@ -240,6 +240,7 @@ struct ServerStatusJson {
 struct ServerCapabilitiesJson {
     live_handoff: bool,
     detached_server_daemon: bool,
+    embedded_app: bool,
 }
 
 #[derive(Serialize)]
@@ -273,6 +274,7 @@ fn server_status_json(server: &ServerRuntimeStatus) -> ServerStatusJson {
                 .map(|capabilities| ServerCapabilitiesJson {
                     live_handoff: capabilities.live_handoff,
                     detached_server_daemon: capabilities.detached_server_daemon,
+                    embedded_app: capabilities.embedded_app,
                 }),
             compatible: protocol.map(|value| value == crate::protocol::PROTOCOL_VERSION),
             socket: api::socket_path().display().to_string(),
@@ -335,4 +337,48 @@ fn print_status_help() {
         "  {:<30} show local client binary status",
         crate::product::command("status client [--json]")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_json_projects_embedded_app_capability() {
+        for embedded_app in [false, true] {
+            let status = ServerRuntimeStatus::Running {
+                version: None,
+                protocol: None,
+                capabilities: Some(crate::api::schema::ServerCapabilities {
+                    live_handoff: true,
+                    detached_server_daemon: true,
+                    embedded_app,
+                }),
+            };
+            let json = serde_json::to_value(server_status_json(&status)).unwrap();
+            assert_eq!(json["capabilities"]["embedded_app"], embedded_app);
+        }
+    }
+
+    #[test]
+    fn status_json_preserves_missing_capability_defaults() {
+        let capabilities = serde_json::from_value(serde_json::json!({
+            "live_handoff": false
+        }))
+        .unwrap();
+        let mut status = ServerRuntimeStatus::Running {
+            version: None,
+            protocol: None,
+            capabilities: Some(capabilities),
+        };
+        let json = serde_json::to_value(server_status_json(&status)).unwrap();
+        assert_eq!(json["capabilities"]["embedded_app"], false);
+        assert_eq!(json["capabilities"]["detached_server_daemon"], false);
+
+        if let ServerRuntimeStatus::Running { capabilities, .. } = &mut status {
+            *capabilities = None;
+        }
+        let json = serde_json::to_value(server_status_json(&status)).unwrap();
+        assert!(json["capabilities"].is_null());
+    }
 }

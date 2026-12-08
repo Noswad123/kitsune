@@ -55,6 +55,34 @@ use super::process_selection::{descendant_entries, foreground_process_from_entry
 use super::{ClipboardImage, ForegroundJob, Signal};
 
 const STILL_ACTIVE: u32 = 259;
+
+pub(crate) fn configure_owned_process_group(
+    _command: &mut std::process::Command,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "bounded SSH control is not supported on Windows",
+    ))
+}
+
+pub(crate) fn terminate_owned_process_group(_group_id: u32) {}
+
+pub(crate) fn owned_child_has_exited(_pid: u32) -> std::io::Result<bool> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "bounded SSH control is not supported on Windows",
+    ))
+}
+
+pub(crate) fn nonblocking_child_pipes(
+    _stdout: &std::process::ChildStdout,
+    _stderr: &std::process::ChildStderr,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "bounded SSH control is not supported on Windows",
+    ))
+}
 const FOREGROUND_PROCESS_SNAPSHOT_CACHE_TTL: Duration = Duration::from_millis(250);
 
 #[derive(Debug)]

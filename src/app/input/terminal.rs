@@ -49,19 +49,34 @@ impl App {
             PreparedPopupInput::NotOpen => {}
             PreparedPopupInput::Consumed => return None,
             PreparedPopupInput::Bytes { target, bytes } => {
+                if !self.can_track_terminal_input(source_id, &target, key) {
+                    return None;
+                }
                 let Some(runtime) = self.popup_runtime() else {
                     self.close_popup_pane();
                     return None;
                 };
-                return runtime.try_send_bytes(bytes).is_ok().then_some(target);
+                if runtime.try_send_bytes(bytes).is_ok() {
+                    self.remember_terminal_input(source_id, &target);
+                    return Some(target);
+                }
+                return None;
             }
         }
 
         let input = self.prepare_terminal_key_forward(source_id, key)?;
+        if !self.can_track_terminal_input(source_id, &input.target, key) {
+            return None;
+        }
         let sent = self
             .lookup_runtime_sender(input.ws_idx, input.pane_id)
             .is_some_and(|runtime| runtime.try_send_bytes(input.bytes).is_ok());
-        sent.then_some(input.target)
+        if sent {
+            self.remember_terminal_input(source_id, &input.target);
+            Some(input.target)
+        } else {
+            None
+        }
     }
 
     fn prepare_terminal_key_forward(
@@ -332,6 +347,97 @@ impl App {
         bytes.is_empty() || runtime.try_send_bytes(Bytes::from(bytes)).is_ok()
     }
 
+    pub(crate) fn admit_terminal_source_key(
+        &mut self,
+        source: InputSourceId,
+        key: TerminalKey,
+    ) -> bool {
+        let new_key = key.kind != crossterm::event::KeyEventKind::Release
+            && !key.is_text_commit
+            && !self.pressed_terminal_keys.contains_key(&(source, key.code))
+            && !self.suppressed_repeat_keys.contains(&(source, key.code));
+        let keys = self
+            .pressed_terminal_keys
+            .keys()
+            .filter(|(id, _)| *id == source)
+            .count()
+            + self
+                .suppressed_repeat_keys
+                .iter()
+                .filter(|id| id.0 == source && !self.pressed_terminal_keys.contains_key(*id))
+                .count();
+        if new_key && keys >= crate::app::MAX_SOURCE_TERMINAL_INPUT {
+            self.terminal_input_obligations
+                .entry(source)
+                .or_default()
+                .failed = true;
+            warn!(
+                source,
+                "terminal source key limit exceeded; source requires reconnect"
+            );
+            return false;
+        }
+        !self
+            .terminal_input_obligations
+            .get(&source)
+            .is_some_and(|input| input.failed)
+    }
+
+    fn can_track_terminal_input(
+        &mut self,
+        source: InputSourceId,
+        target: &TerminalInputTarget,
+        key: TerminalKey,
+    ) -> bool {
+        if !self.admit_terminal_source_key(source, key) {
+            return false;
+        }
+        let input = self.terminal_input_obligations.entry(source).or_default();
+        if !input.touched.contains(&target.terminal_id)
+            && input.touched.len() >= crate::app::MAX_SOURCE_TERMINAL_INPUT
+        {
+            input.failed = true;
+            warn!(
+                source,
+                "terminal input ownership limit exceeded; source requires reconnect"
+            );
+        }
+        !input.failed
+    }
+
+    fn remember_terminal_input(&mut self, source: InputSourceId, target: &TerminalInputTarget) {
+        let input = self.terminal_input_obligations.entry(source).or_default();
+        if !input.touched.contains(&target.terminal_id)
+            && input.touched.len() >= crate::app::MAX_SOURCE_TERMINAL_INPUT
+        {
+            input.failed = true;
+            warn!(
+                source,
+                "terminal input tracking overflow; source requires reconnect"
+            );
+        } else {
+            input.touched.insert(target.terminal_id.clone());
+        }
+    }
+
+    pub(crate) fn forward_owned_terminal_key_headless(
+        &mut self,
+        source: InputSourceId,
+        target: &TerminalInputTarget,
+        key: TerminalKey,
+    ) -> bool {
+        if !self.can_track_terminal_input(source, target, key) {
+            return false;
+        }
+        if self.forward_terminal_key_to_target_headless(target, key) {
+            // Accepted keyups leave held ownership, but not this FIFO obligation.
+            self.remember_terminal_input(source, target);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) async fn forward_terminal_key_to_target(
         &self,
         target: &TerminalInputTarget,
@@ -344,73 +450,182 @@ impl App {
         bytes.is_empty() || runtime.send_bytes(Bytes::from(bytes)).await.is_ok()
     }
 
-    fn take_pressed_keys_for_source(
-        &mut self,
+    fn pressed_keys_for_source(
+        &self,
         source_id: crate::app::InputSourceId,
-    ) -> Vec<crate::app::PressedTerminalKey> {
-        let pressed = self
-            .pressed_terminal_keys
+    ) -> Vec<((InputSourceId, KeyCode), crate::app::PressedTerminalKey)> {
+        self.pressed_terminal_keys
             .iter()
             .filter(|((id, _), _)| *id == source_id)
-            .map(|(_, pressed)| pressed.clone())
+            .map(|(id, pressed)| (*id, pressed.clone()))
+            .collect()
+    }
+
+    pub(crate) fn release_input_source_headless(&mut self, source_id: crate::app::InputSourceId) {
+        self.cancel_managed_input_source(source_id);
+        self.pending_url_click_sources.remove(&source_id);
+        for (id, pressed) in self.pressed_keys_for_source(source_id) {
+            let release = pressed
+                .key
+                .with_kind(crossterm::event::KeyEventKind::Release);
+            if self.forward_owned_terminal_key_headless(source_id, &pressed.target, release) {
+                self.pressed_terminal_keys.remove(&id);
+            }
+        }
+        self.suppressed_repeat_keys
+            .retain(|(id, _)| *id != source_id);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn begin_checked_input_release(
+        &mut self,
+        source_id: crate::app::InputSourceId,
+        deadline: std::time::Instant,
+    ) -> crate::server::headless::CheckedInputRelease {
+        self.begin_checked_input_release_with(source_id, deadline, |runtime, bytes, deadline| {
+            runtime.try_send_tracked_bytes(bytes, deadline)
+        })
+    }
+
+    #[cfg(unix)]
+    fn begin_checked_input_release_with(
+        &mut self,
+        source_id: InputSourceId,
+        deadline: std::time::Instant,
+        mut send: impl FnMut(
+            &crate::terminal::TerminalRuntime,
+            Bytes,
+            std::time::Instant,
+        ) -> Result<
+            std::sync::mpsc::Receiver<std::io::Result<()>>,
+            tokio::sync::mpsc::error::TrySendError<Bytes>,
+        >,
+    ) -> crate::server::headless::CheckedInputRelease {
+        self.cancel_managed_input_source(source_id);
+        self.pending_url_click_sources.remove(&source_id);
+        let pressed: Vec<_> = self
+            .pressed_keys_for_source(source_id)
+            .into_iter()
+            .map(|(_, key)| key)
             .collect();
         self.pressed_terminal_keys
             .retain(|(id, _), _| *id != source_id);
         self.suppressed_repeat_keys
             .retain(|(id, _)| *id != source_id);
-        pressed
-    }
-
-    pub(crate) fn release_input_source_headless(&mut self, source_id: crate::app::InputSourceId) {
-        self.pending_url_click_sources.remove(&source_id);
-        for pressed in self.take_pressed_keys_for_source(source_id) {
-            let release = pressed
-                .key
-                .with_kind(crossterm::event::KeyEventKind::Release);
-            let _ = self.forward_terminal_key_to_target_headless(&pressed.target, release);
+        let mut input = self
+            .terminal_input_obligations
+            .remove(&source_id)
+            .unwrap_or_default();
+        let mut batches: std::collections::HashMap<_, Vec<u8>> = input
+            .touched
+            .iter()
+            .cloned()
+            .map(|terminal| (terminal, Vec::new()))
+            .collect();
+        let mut failed = input.failed;
+        for key in &pressed {
+            if !input.touched.contains(&key.target.terminal_id)
+                && input.touched.len() >= crate::app::MAX_SOURCE_TERMINAL_INPUT
+            {
+                failed = true;
+                continue;
+            }
+            input.touched.insert(key.target.terminal_id.clone());
+            let Some(runtime) = self.terminal_input_runtime(&key.target) else {
+                failed = true;
+                continue;
+            };
+            let release = key.key.with_kind(crossterm::event::KeyEventKind::Release);
+            let bytes = runtime.encode_terminal_key(release);
+            batches
+                .entry(key.target.terminal_id.clone())
+                .or_insert_with(Vec::new)
+                .extend_from_slice(&bytes);
+        }
+        let mut receipts = Vec::new();
+        for (terminal_id, bytes) in batches {
+            let target = TerminalInputTarget { terminal_id };
+            let Some(runtime) = self.terminal_input_runtime(&target) else {
+                failed = true;
+                continue;
+            };
+            // Empty batches are FIFO barriers, not immediate local success. They
+            // cover accepted ordinary keyups even when no key remains held.
+            match send(runtime, Bytes::from(bytes), deadline) {
+                Ok(receipt) => receipts.push(receipt),
+                // Full means not accepted. Fail closed, never replay a partial batch.
+                Err(_) => failed = true,
+            }
+        }
+        crate::server::headless::CheckedInputRelease {
+            pressed,
+            touched: input.touched,
+            receipts,
+            deadline,
+            failed,
         }
     }
 
     pub(crate) async fn release_input_source(&mut self, source_id: crate::app::InputSourceId) {
+        self.cancel_managed_input_source(source_id);
         self.pending_url_click_sources.remove(&source_id);
-        for pressed in self.take_pressed_keys_for_source(source_id) {
+        for (id, pressed) in self.pressed_keys_for_source(source_id) {
             let release = pressed
                 .key
                 .with_kind(crossterm::event::KeyEventKind::Release);
-            let _ = self
+            if !self.can_track_terminal_input(source_id, &pressed.target, release) {
+                continue;
+            }
+            if self
                 .forward_terminal_key_to_target(&pressed.target, release)
-                .await;
+                .await
+            {
+                self.remember_terminal_input(source_id, &pressed.target);
+                self.pressed_terminal_keys.remove(&id);
+            }
         }
-    }
-
-    fn take_inspector_terminal_keys(&mut self) -> Vec<crate::app::PressedTerminalKey> {
-        std::mem::take(&mut self.pressed_terminal_keys)
-            .into_iter()
-            .map(|(id, pressed)| {
-                // A held pre-modal key must not start repeating into a terminal on close.
-                self.suppressed_repeat_keys.insert(id);
-                pressed
-            })
-            .collect()
+        self.suppressed_repeat_keys
+            .retain(|(id, _)| *id != source_id);
     }
 
     pub(crate) fn suspend_inspector_terminal_keys_headless(&mut self) {
-        for pressed in self.take_inspector_terminal_keys() {
+        let pressed: Vec<_> = self
+            .pressed_terminal_keys
+            .iter()
+            .map(|(id, key)| (*id, key.clone()))
+            .collect();
+        for (id, pressed) in pressed {
+            self.suppressed_repeat_keys.insert(id);
             let release = pressed
                 .key
                 .with_kind(crossterm::event::KeyEventKind::Release);
-            let _ = self.forward_terminal_key_to_target_headless(&pressed.target, release);
+            if self.forward_owned_terminal_key_headless(id.0, &pressed.target, release) {
+                self.pressed_terminal_keys.remove(&id);
+            }
         }
     }
 
     pub(crate) async fn suspend_inspector_terminal_keys(&mut self) {
-        for pressed in self.take_inspector_terminal_keys() {
+        let pressed: Vec<_> = self
+            .pressed_terminal_keys
+            .iter()
+            .map(|(id, key)| (*id, key.clone()))
+            .collect();
+        for (id, pressed) in pressed {
+            self.suppressed_repeat_keys.insert(id);
             let release = pressed
                 .key
                 .with_kind(crossterm::event::KeyEventKind::Release);
-            let _ = self
+            if !self.can_track_terminal_input(id.0, &pressed.target, release) {
+                continue;
+            }
+            if self
                 .forward_terminal_key_to_target(&pressed.target, release)
-                .await;
+                .await
+            {
+                self.remember_terminal_input(id.0, &pressed.target);
+                self.pressed_terminal_keys.remove(&id);
+            }
         }
     }
 
@@ -506,6 +721,462 @@ mod tests {
     use super::super::{unique_temp_path, wait_for_file};
     use super::*;
     use crate::{config::Config, events::AppEvent, workspace::Workspace};
+
+    #[cfg(unix)]
+    fn ownership_app(
+        capacity: usize,
+    ) -> (App, tokio::sync::mpsc::Receiver<Bytes>, TerminalInputTarget) {
+        let mut app = app_for_mouse_test();
+        let mut workspace = Workspace::test_new("ownership");
+        let pane = workspace.tabs[0].root_pane;
+        let target = TerminalInputTarget {
+            terminal_id: workspace.terminal_id(pane).unwrap().clone(),
+        };
+        let (runtime, input) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                80,
+                24,
+                0,
+                b"\x1b[>15u",
+                capacity,
+            );
+        workspace.insert_test_runtime(pane, runtime);
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        app.state.mode = Mode::Terminal;
+        (app, input, target)
+    }
+
+    #[cfg(unix)]
+    fn route_owned_key(app: &mut App, source: InputSourceId, kind: KeyEventKind) {
+        app.route_client_events_from(
+            source,
+            vec![crate::raw_input::RawInputEvent::Key(
+                TerminalKey::new(KeyCode::Char('a'), KeyModifiers::NONE).with_kind(kind),
+            )],
+            false,
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_repeat_and_keyup_preserve_press_until_checked_release_fails_explicitly() {
+        let (mut app, mut input, target) = ownership_app(1);
+        let source = 42;
+        route_owned_key(&mut app, source, KeyEventKind::Press);
+        route_owned_key(&mut app, source, KeyEventKind::Repeat);
+        assert_eq!(
+            app.pressed_terminal_keys[&(source, KeyCode::Char('a'))].target,
+            target
+        );
+        route_owned_key(&mut app, source, KeyEventKind::Release);
+        assert_eq!(
+            app.pressed_terminal_keys.len(),
+            1,
+            "Full keyup must not erase ownership"
+        );
+        let now = std::time::Instant::now();
+        let mut batches = Vec::new();
+        let mut release = app.begin_checked_input_release_with(
+            source,
+            now + std::time::Duration::from_secs(2),
+            |_, bytes, _| {
+                batches.push(bytes.clone());
+                Err(tokio::sync::mpsc::error::TrySendError::Full(bytes))
+            },
+        );
+        assert_eq!(batches, vec![Bytes::from_static(b"\x1b[97;1:3u")]);
+        assert_eq!(release.pressed.len(), 1);
+        assert_eq!(release.touched.len(), 1);
+        assert_eq!(
+            release.poll(now),
+            Some(false),
+            "zero accepted receipts must not ACK"
+        );
+        assert!(
+            app.pressed_terminal_keys.is_empty(),
+            "ownership transferred to explicit obligation"
+        );
+        assert!(!app.terminal_input_obligations.contains_key(&source));
+        input.try_recv().unwrap();
+        assert!(
+            input.try_recv().is_err(),
+            "rejected keyups were never accepted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn accepted_stalled_keyup_keeps_original_terminal_barrier_without_synthetic_replay() {
+        let (mut app, mut input, target) = ownership_app(2);
+        let source = 42;
+        route_owned_key(&mut app, source, KeyEventKind::Press);
+        app.state.workspaces.push(Workspace::test_new("other"));
+        app.state.active = Some(1);
+        route_owned_key(&mut app, source, KeyEventKind::Release);
+        assert!(app.pressed_terminal_keys.is_empty());
+        assert!(app.terminal_input_obligations[&source]
+            .touched
+            .contains(&target.terminal_id));
+        let (written, receipt) = std::sync::mpsc::channel();
+        let mut receipt = Some(receipt);
+        let now = std::time::Instant::now();
+        let mut batches = Vec::new();
+        let mut release = app.begin_checked_input_release_with(
+            source,
+            now + std::time::Duration::from_secs(2),
+            |_, bytes, _| {
+                batches.push(bytes);
+                Ok(receipt.take().unwrap())
+            },
+        );
+        assert_eq!(
+            batches,
+            vec![Bytes::new()],
+            "accepted keyup needs only FIFO barrier, never replay"
+        );
+        assert!(release.pressed.is_empty());
+        assert_eq!(release.touched.len(), 1);
+        assert_eq!(
+            release.poll(now),
+            None,
+            "empty barrier cannot mean local completion"
+        );
+        assert_eq!(
+            input.try_recv().unwrap(),
+            Bytes::from_static(b"\x1b[97;1:1u")
+        );
+        assert_eq!(
+            input.try_recv().unwrap(),
+            Bytes::from_static(b"\x1b[97;1:3u")
+        );
+        assert!(input.try_recv().is_err());
+        written.send(Ok(())).unwrap();
+        assert_eq!(release.poll(now), Some(true));
+        assert!(!app.terminal_input_obligations.contains_key(&source));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_enter_setup_and_enhanced_press_paste_preserve_every_unreleased_owner() {
+        for press in [b"\x1b[106u".as_slice(), b"\x1b[106;1:1u"] {
+            for balanced_setup in [false, true] {
+                let (mut app, mut input, target) = ownership_app(8);
+                let source = 42;
+                let mut framer = crate::raw_input::RawInputFramer::default();
+                app.terminal_input_runtime(&target)
+                    .unwrap()
+                    .test_process_pty_bytes(b"\x1b[<u");
+                assert!(!app
+                    .terminal_input_runtime(&target)
+                    .unwrap()
+                    .keyboard_protocol()
+                    .reports_event_types());
+                app.route_client_envelopes_from(source, framer.push_preserving(b"\r"), false);
+                assert_eq!(input.try_recv().unwrap(), Bytes::from_static(b"\r"));
+                assert!(app
+                    .pressed_terminal_keys
+                    .contains_key(&(source, KeyCode::Enter)));
+                if balanced_setup {
+                    app.route_client_envelopes_from(
+                        source,
+                        framer.push_preserving(b"\x1b[13;1:3u"),
+                        false,
+                    );
+                    assert!(app.pressed_terminal_keys.is_empty());
+                    assert!(
+                        input.try_recv().is_err(),
+                        "legacy release must not inject bytes"
+                    );
+                    app.route_client_events_from(
+                        source,
+                        vec![crate::raw_input::RawInputEvent::Paste(
+                            "fixture-enhanced\n".into(),
+                        )],
+                        false,
+                    );
+                    assert_eq!(
+                        input.try_recv().unwrap(),
+                        Bytes::from_static(b"fixture-enhanced\n")
+                    );
+                    assert!(
+                        app.pressed_terminal_keys.is_empty(),
+                        "paste newline must not own Enter"
+                    );
+                }
+                app.terminal_input_runtime(&target)
+                    .unwrap()
+                    .test_process_pty_bytes(b"\x1b[>15u\x1b[?2004h");
+                let envelopes = framer.push_preserving(press);
+                assert!(
+                    matches!(&envelopes[..], [crate::raw_input::RawInputEnvelope {
+                    event: crate::raw_input::RawInputEvent::Key(key), ..
+                }] if !key.is_text_commit && key.code == KeyCode::Char('j') && key.kind == KeyEventKind::Press)
+                );
+                app.route_client_envelopes_from(source, envelopes, false);
+                app.route_client_events_from(
+                    source,
+                    vec![crate::raw_input::RawInputEvent::Paste(
+                        "literal ctrl+/".into(),
+                    )],
+                    false,
+                );
+                assert_eq!(
+                    input.try_recv().unwrap(),
+                    Bytes::from_static(b"\x1b[106;1:1u")
+                );
+                assert_eq!(
+                    input.try_recv().unwrap(),
+                    Bytes::from_static(b"\x1b[200~literal ctrl+/\x1b[201~")
+                );
+                assert_eq!(
+                    app.pressed_terminal_keys.len(),
+                    if balanced_setup { 1 } else { 2 }
+                );
+                let now = std::time::Instant::now();
+                let mut batches = Vec::new();
+                let mut release = app.begin_checked_input_release_with(
+                    source,
+                    now + std::time::Duration::from_secs(2),
+                    |_, bytes, _| {
+                        batches.push(bytes);
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        tx.send(Ok(())).unwrap();
+                        Ok(rx)
+                    },
+                );
+                assert_eq!(batches.len(), 1);
+                assert_eq!(release.pressed.len(), if balanced_setup { 1 } else { 2 });
+                let events = framer.push(&batches[0]);
+                let mut keys = Vec::new();
+                for event in events {
+                    let crate::raw_input::RawInputEvent::Key(key) = event else {
+                        panic!("non-key in release batch: {batches:02x?}");
+                    };
+                    assert_eq!(key.kind, KeyEventKind::Release);
+                    keys.push(key.code);
+                }
+                assert_eq!(
+                    keys.iter()
+                        .filter(|code| **code == KeyCode::Char('j'))
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    keys.iter().filter(|code| **code == KeyCode::Enter).count(),
+                    usize::from(!balanced_setup)
+                );
+                assert_eq!(
+                    keys.len(),
+                    if balanced_setup { 1 } else { 2 },
+                    "release batch: {batches:02x?}"
+                );
+                if balanced_setup {
+                    assert_eq!(batches[0], Bytes::from_static(b"\x1b[106;1:3u"));
+                }
+                assert_eq!(release.poll(now), Some(true));
+                assert!(app.pressed_terminal_keys.is_empty());
+                assert!(
+                    input.try_recv().is_err(),
+                    "only the tracked batch may send release bytes"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_keeps_rejected_releases_and_remembers_accepted_releases_for_fence() {
+        for inspector in [false, true] {
+            let (mut app, mut input, target) = ownership_app(1);
+            let source = 42;
+            route_owned_key(&mut app, source, KeyEventKind::Press);
+            if inspector {
+                app.suspend_inspector_terminal_keys_headless();
+            } else {
+                app.release_input_source_headless(source);
+            }
+            assert_eq!(
+                app.pressed_terminal_keys.len(),
+                1,
+                "cleanup Full must retain key"
+            );
+            input.try_recv().unwrap();
+            if inspector {
+                app.suspend_inspector_terminal_keys_headless();
+            } else {
+                app.release_input_source_headless(source);
+            }
+            assert!(app.pressed_terminal_keys.is_empty());
+            assert!(app.terminal_input_obligations[&source]
+                .touched
+                .contains(&target.terminal_id));
+            assert_eq!(
+                input.try_recv().unwrap(),
+                Bytes::from_static(b"\x1b[97;1:3u")
+            );
+            if inspector {
+                app.suspend_inspector_terminal_keys_headless();
+            } else {
+                app.release_input_source_headless(source);
+            }
+            assert!(
+                input.try_recv().is_err(),
+                "accepted cleanup keyup must not be duplicated"
+            );
+            let (written, receipt) = std::sync::mpsc::channel();
+            let mut receipt = Some(receipt);
+            let now = std::time::Instant::now();
+            let mut release = app.begin_checked_input_release_with(
+                source,
+                now + std::time::Duration::from_secs(2),
+                |_, bytes, _| {
+                    assert!(bytes.is_empty());
+                    Ok(receipt.take().unwrap())
+                },
+            );
+            assert_eq!(release.poll(now), None);
+            written.send(Ok(())).unwrap();
+            assert_eq!(release.poll(now), Some(true));
+            assert!(app
+                .suppressed_repeat_keys
+                .iter()
+                .all(|(id, _)| *id != source));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn async_cleanup_helpers_also_retain_failed_keyups() {
+        for inspector in [false, true] {
+            let (mut app, mut input, target) = ownership_app(1);
+            let source = 42;
+            route_owned_key(&mut app, source, KeyEventKind::Press);
+            input.close();
+            if inspector {
+                app.suspend_inspector_terminal_keys().await;
+            } else {
+                app.release_input_source(source).await;
+            }
+            assert_eq!(app.pressed_terminal_keys.len(), 1);
+            assert_eq!(
+                app.pressed_terminal_keys[&(source, KeyCode::Char('a'))].target,
+                target
+            );
+            assert!(app.terminal_input_obligations[&source]
+                .touched
+                .contains(&target.terminal_id));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ownership_limits_are_bounded_and_overflow_cannot_be_acknowledged() {
+        let (mut app, _input, target) = ownership_app(1);
+        let source = 42;
+        let key = TerminalKey::new(KeyCode::Char('z'), KeyModifiers::NONE);
+        for code in (0..crate::app::MAX_SOURCE_TERMINAL_INPUT)
+            .map(|i| KeyCode::Char(char::from_u32(0x1000 + i as u32).unwrap()))
+        {
+            app.pressed_terminal_keys.insert(
+                (source, code),
+                crate::app::PressedTerminalKey {
+                    target: target.clone(),
+                    key,
+                },
+            );
+        }
+        assert!(!app.can_track_terminal_input(source, &target, key));
+        assert_eq!(
+            app.pressed_terminal_keys.len(),
+            crate::app::MAX_SOURCE_TERMINAL_INPUT
+        );
+        let now = std::time::Instant::now();
+        let mut release = app.begin_checked_input_release_with(
+            source,
+            now + std::time::Duration::from_secs(2),
+            |_, _, _| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send(Ok(())).unwrap();
+                Ok(rx)
+            },
+        );
+        assert_eq!(
+            release.poll(now),
+            Some(false),
+            "overflow is an explicit source failure"
+        );
+
+        let (mut app, _input, target) = ownership_app(1);
+        for code in (0..crate::app::MAX_SOURCE_TERMINAL_INPUT)
+            .map(|i| KeyCode::Char(char::from_u32(0x1000 + i as u32).unwrap()))
+        {
+            app.suppressed_repeat_keys.insert((source, code));
+        }
+        assert!(!app.admit_terminal_source_key(source, key));
+        assert!(
+            app.can_track_terminal_input(source + 1, &target, key),
+            "limits are per source"
+        );
+
+        let (mut app, _input, target) = ownership_app(1);
+        for _ in 0..crate::app::MAX_SOURCE_TERMINAL_INPUT {
+            app.remember_terminal_input(
+                source,
+                &TerminalInputTarget {
+                    terminal_id: crate::terminal::TerminalId::alloc(),
+                },
+            );
+        }
+        assert!(!app.can_track_terminal_input(source, &target, key));
+        assert_eq!(
+            app.terminal_input_obligations[&source].touched.len(),
+            crate::app::MAX_SOURCE_TERMINAL_INPUT
+        );
+        assert!(app.terminal_input_obligations[&source].failed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_channel_release_keeps_snapshot_and_regular_focuslost_cannot_duplicate_keyups() {
+        let mut app = app_for_mouse_test();
+        let mut workspace = Workspace::test_new("release");
+        let pane = workspace.tabs[0].root_pane;
+        let target = TerminalInputTarget {
+            terminal_id: workspace.terminal_id(pane).unwrap().clone(),
+        };
+        let (runtime, mut input) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                80,
+                24,
+                0,
+                b"\x1b[>15u",
+                1,
+            );
+        runtime
+            .try_send_bytes(Bytes::from_static(b"queued"))
+            .unwrap();
+        workspace.insert_test_runtime(pane, runtime);
+        app.state.workspaces = vec![workspace];
+        let source = 42;
+        let key = TerminalKey::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        app.pressed_terminal_keys.insert(
+            (source, key.code),
+            crate::app::PressedTerminalKey { target, key },
+        );
+        let now = std::time::Instant::now();
+        let mut release =
+            app.begin_checked_input_release(source, now + std::time::Duration::from_secs(2));
+        assert_eq!(release.pressed.len(), 1);
+        assert!(app.pressed_terminal_keys.is_empty());
+        app.release_input_source_headless(source);
+        // Channel-only runtimes cannot prove physical delivery, even if their
+        // ordinary queue later drains. Physical Full is covered by actor tests.
+        assert_eq!(release.poll(now), Some(false));
+        assert_eq!(input.try_recv().unwrap(), Bytes::from_static(b"queued"));
+        assert!(input.try_recv().is_err());
+        assert_eq!(release.pressed.len(), 1);
+    }
 
     #[tokio::test]
     async fn integration_inspector_prefix_and_custom_binding_keep_plain_a_and_modal_keys_private() {

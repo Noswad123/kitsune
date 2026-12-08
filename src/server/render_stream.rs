@@ -330,7 +330,28 @@ pub(crate) fn render_virtual_with_runtime_registry(
         .expect("render to TestBackend should never fail");
 
     let buffer = terminal.backend().buffer().clone();
-    let cursor = if popup_visible {
+    let cursor = if app_state.managed_active() {
+        if app_state.managed_view.presentation.outer_control
+            || app_state.managed_view.presentation.connect_dialog.is_some()
+            || app_state.view.layout != crate::app::state::ViewLayout::Desktop
+        {
+            None
+        } else {
+            app_state
+                .managed_view
+                .cursor
+                .filter(|cursor| {
+                    cursor.x < app_state.view.terminal_area.width
+                        && cursor.y < app_state.view.terminal_area.height
+                })
+                .map(|cursor| CursorState {
+                    x: cursor.x + app_state.view.terminal_area.x,
+                    y: cursor.y + app_state.view.terminal_area.y,
+                    visible: cursor.visible,
+                    shape: cursor.shape,
+                })
+        }
+    } else if popup_visible {
         popup_terminal_cursor(app_state, terminal_runtimes)
     } else if suppress_focused_terminal_cursor {
         None
@@ -402,6 +423,9 @@ pub(crate) fn visible_hyperlinks(
     app_state: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
 ) -> Vec<((u16, u16), String, String)> {
+    if app_state.managed_active() {
+        return Vec::new();
+    }
     crate::ui::tab_surface_hyperlinks(app_state, terminal_runtimes, app_state.view.tab_surface())
 }
 

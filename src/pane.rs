@@ -30,11 +30,11 @@ mod state;
 mod terminal;
 mod xtgettcap;
 
-use self::terminal::{GhosttyPaneTerminal, PaneTerminal};
 pub(crate) use self::terminal::{
-    TerminalDirtyPatch, TerminalDirtyPatchOutcome, TerminalReadSnapshot, TerminalTextMatch,
-    TerminalTextPoint, TerminalWordMotion,
+    generic_vt_snapshot, TerminalDirtyPatch, TerminalDirtyPatchOutcome, TerminalReadSnapshot,
+    TerminalTextMatch, TerminalTextPoint, TerminalWordMotion,
 };
+use self::terminal::{GhosttyPaneTerminal, PaneTerminal};
 pub use self::{
     state::PaneState,
     terminal::{InputState, ScrollMetrics, TerminalCursorState},
@@ -1429,6 +1429,26 @@ impl PaneRuntime {
 
     pub fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         self.io.try_send_bytes(bytes)
+    }
+
+    pub fn try_send_tracked_bytes(
+        &self,
+        bytes: Bytes,
+        deadline: std::time::Instant,
+    ) -> Result<std::sync::mpsc::Receiver<std::io::Result<()>>, mpsc::error::TrySendError<Bytes>>
+    {
+        match &self.io {
+            PaneRuntimeIo::Actor(actor) => actor.try_write_tracked_input(bytes, deadline),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { .. } => {
+                let (reply, receipt) = std::sync::mpsc::channel();
+                let _ = reply.send(Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "channel-only runtime cannot verify PTY write completion",
+                )));
+                Ok(receipt)
+            }
+        }
     }
 
     pub async fn send_paste(&self, text: String) -> Result<(), mpsc::error::SendError<Bytes>> {

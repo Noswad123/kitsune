@@ -1662,6 +1662,227 @@
           ],
           "type": "object"
         },
+        "AttachmentConnectParams": {
+          "properties": {
+            "binary": {
+              "default": "kitsune",
+              "type": "string"
+            },
+            "cols": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "rows": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "session": {
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "session",
+            "cols",
+            "rows"
+          ],
+          "type": "object"
+        },
+        "AttachmentFocusParams": {
+          "properties": {
+            "expected_incarnation": {
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/schemas/request/$defs/AttachmentTarget"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "expected_incarnation",
+            "workspace_id"
+          ],
+          "type": "object"
+        },
+        "AttachmentOpenParams": {
+          "properties": {
+            "binary": {
+              "default": "kitsune",
+              "type": "string"
+            },
+            "cols": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "expected_incarnation": {
+              "type": "string"
+            },
+            "rows": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "session": {
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "session",
+            "expected_incarnation",
+            "cols",
+            "rows"
+          ],
+          "type": "object"
+        },
+        "AttachmentOperationRef": {
+          "properties": {
+            "operation_id": {
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/schemas/request/$defs/AttachmentTarget"
+            }
+          },
+          "required": [
+            "target",
+            "operation_id"
+          ],
+          "type": "object"
+        },
+        "AttachmentPasteParams": {
+          "properties": {
+            "target": {
+              "$ref": "#/schemas/request/$defs/AttachmentTarget"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "text"
+          ],
+          "type": "object"
+        },
+        "AttachmentReadParams": {
+          "properties": {
+            "after_cursor": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "attachment_id": {
+              "type": "string"
+            },
+            "generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_bytes": {
+              "default": 4194304,
+              "description": "Budget for serialized complete frames (1024..=4194304 bytes).\nAttachment metadata adds at most 16 KiB, excluding the API envelope/request ID.",
+              "format": "uint32",
+              "maximum": 4194304,
+              "minimum": 1024,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "attachment_id",
+            "generation"
+          ],
+          "type": "object"
+        },
+        "AttachmentResizeParams": {
+          "properties": {
+            "attachment_id": {
+              "type": "string"
+            },
+            "cols": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "rows": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "attachment_id",
+            "generation",
+            "cols",
+            "rows"
+          ],
+          "type": "object"
+        },
+        "AttachmentTarget": {
+          "properties": {
+            "attachment_id": {
+              "type": "string"
+            },
+            "generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "attachment_id",
+            "generation"
+          ],
+          "type": "object"
+        },
+        "AttachmentWriteParams": {
+          "properties": {
+            "attachment_id": {
+              "type": "string"
+            },
+            "data_base64": {
+              "type": "string"
+            },
+            "generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "attachment_id",
+            "generation",
+            "data_base64"
+          ],
+          "type": "object"
+        },
         "ClientWindowTitleSetParams": {
           "properties": {
             "title": {
@@ -3327,6 +3548,21 @@
           ],
           "type": "string"
         },
+        "RuntimeFocusWorkspaceParams": {
+          "properties": {
+            "expected_incarnation": {
+              "type": "string"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "expected_incarnation",
+            "workspace_id"
+          ],
+          "type": "object"
+        },
         "ServerLiveHandoffParams": {
           "properties": {
             "expected_protocol": {
@@ -4171,6 +4407,230 @@
         {
           "properties": {
             "method": {
+              "const": "attachment.connect",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AttachmentConnectParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "attachment.inventory",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AttachmentTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "attachment.refresh",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AttachmentTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "attachment.focus",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AttachmentFocusParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "attachment.focus_status",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AttachmentOperationRef"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "attachment.paste",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AttachmentPasteParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "attachment.release_input",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AttachmentTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "attachment.open",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AttachmentOpenParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "attachment.list",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "attachment.inspect",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AttachmentTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "attachment.read",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AttachmentReadParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "attachment.write",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AttachmentWriteParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "attachment.resize",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AttachmentResizeParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "attachment.close",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AttachmentTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "ping",
               "type": "string"
             },
@@ -4320,6 +4780,38 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "runtime.describe",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "runtime.focus_workspace",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/RuntimeFocusWorkspaceParams"
             }
           },
           "required": [
@@ -6032,6 +6524,363 @@
           ],
           "type": "object"
         },
+        "AttachmentControlDescriptor": {
+          "properties": {
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "version"
+          ],
+          "type": "object"
+        },
+        "AttachmentFocusState": {
+          "enum": [
+            "queued",
+            "running",
+            "succeeded",
+            "failed",
+            "superseded"
+          ],
+          "type": "string"
+        },
+        "AttachmentFocusStatus": {
+          "properties": {
+            "error": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ErrorBody"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "expected_incarnation": {
+              "type": "string"
+            },
+            "operation": {
+              "$ref": "#/schemas/success_response/$defs/AttachmentOperationRef"
+            },
+            "state": {
+              "$ref": "#/schemas/success_response/$defs/AttachmentFocusState"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "operation",
+            "workspace_id",
+            "expected_incarnation",
+            "state"
+          ],
+          "type": "object"
+        },
+        "AttachmentFrame": {
+          "properties": {
+            "cols": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "cursor": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "data_base64": {
+              "type": "string"
+            },
+            "full": {
+              "type": "boolean"
+            },
+            "rows": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "seq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "cursor",
+            "seq",
+            "cols",
+            "rows",
+            "full",
+            "data_base64"
+          ],
+          "type": "object"
+        },
+        "AttachmentGeometry": {
+          "properties": {
+            "cols": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "rows": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "cols",
+            "rows"
+          ],
+          "type": "object"
+        },
+        "AttachmentInfo": {
+          "properties": {
+            "attachment_id": {
+              "type": "string"
+            },
+            "binary": {
+              "default": "kitsune",
+              "type": "string"
+            },
+            "cache_valid": {
+              "type": "boolean"
+            },
+            "discovered_incarnation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "error": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ErrorBody"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "expected_incarnation": {
+              "type": "string"
+            },
+            "first_cursor": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "last_cursor": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "modes": {
+              "$ref": "#/schemas/success_response/$defs/AttachmentModes"
+            },
+            "observed_geometry": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AttachmentGeometry"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "phase": {
+              "$ref": "#/schemas/success_response/$defs/AttachmentPhase"
+            },
+            "requested_geometry": {
+              "$ref": "#/schemas/success_response/$defs/AttachmentGeometry"
+            },
+            "session": {
+              "type": "string"
+            },
+            "status_revision": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "attachment_id",
+            "generation",
+            "phase",
+            "status_revision",
+            "target",
+            "session",
+            "expected_incarnation",
+            "requested_geometry",
+            "modes",
+            "cache_valid"
+          ],
+          "type": "object"
+        },
+        "AttachmentInputFenceDescriptor": {
+          "properties": {
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "version"
+          ],
+          "type": "object"
+        },
+        "AttachmentInventory": {
+          "properties": {
+            "age_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "error": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ErrorBody"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "refreshing": {
+              "type": "boolean"
+            },
+            "revision": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "runtime": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/RuntimeDescription"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "stale": {
+              "type": "boolean"
+            },
+            "target": {
+              "$ref": "#/schemas/success_response/$defs/AttachmentTarget"
+            }
+          },
+          "required": [
+            "target",
+            "revision",
+            "stale",
+            "refreshing"
+          ],
+          "type": "object"
+        },
+        "AttachmentModes": {
+          "properties": {
+            "kitty_report_all": {
+              "type": "boolean"
+            },
+            "mouse_capture": {
+              "type": "boolean"
+            },
+            "prefix_input_source": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "mouse_capture",
+            "kitty_report_all",
+            "prefix_input_source"
+          ],
+          "type": "object"
+        },
+        "AttachmentOperationRef": {
+          "properties": {
+            "operation_id": {
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/schemas/success_response/$defs/AttachmentTarget"
+            }
+          },
+          "required": [
+            "target",
+            "operation_id"
+          ],
+          "type": "object"
+        },
+        "AttachmentPhase": {
+          "enum": [
+            "opening",
+            "awaiting_frame",
+            "ready",
+            "resyncing",
+            "closing",
+            "closed",
+            "failed"
+          ],
+          "type": "string"
+        },
+        "AttachmentStreamDescriptor": {
+          "properties": {
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "version"
+          ],
+          "type": "object"
+        },
+        "AttachmentTarget": {
+          "properties": {
+            "attachment_id": {
+              "type": "string"
+            },
+            "generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "attachment_id",
+            "generation"
+          ],
+          "type": "object"
+        },
         "ClientWindowTitleReason": {
           "enum": [
             "set",
@@ -6060,6 +6909,34 @@
             "failed"
           ],
           "type": "string"
+        },
+        "EmbeddedAttachmentDescriptor": {
+          "properties": {
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "version"
+          ],
+          "type": "object"
+        },
+        "ErrorBody": {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "message"
+          ],
+          "type": "object"
         },
         "EventData": {
           "oneOf": [
@@ -7726,6 +8603,189 @@
           "oneOf": [
             {
               "properties": {
+                "inventory": {
+                  "$ref": "#/schemas/success_response/$defs/AttachmentInventory"
+                },
+                "type": {
+                  "const": "attachment_inventory",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "inventory"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "operation": {
+                  "$ref": "#/schemas/success_response/$defs/AttachmentOperationRef"
+                },
+                "type": {
+                  "const": "attachment_focus_operation",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "operation"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "status": {
+                  "$ref": "#/schemas/success_response/$defs/AttachmentFocusStatus"
+                },
+                "type": {
+                  "const": "attachment_focus_status",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "status"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "attachment": {
+                  "$ref": "#/schemas/success_response/$defs/AttachmentInfo"
+                },
+                "type": {
+                  "const": "attachment_info",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "attachment"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "attachments": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/AttachmentInfo"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "attachment_list",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "attachments"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "attachment": {
+                  "$ref": "#/schemas/success_response/$defs/AttachmentInfo"
+                },
+                "frames": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/AttachmentFrame"
+                  },
+                  "type": "array"
+                },
+                "next_cursor": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "reset_required": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "const": "attachment_read",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "attachment",
+                "frames",
+                "reset_required"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Acceptance into the local bounded queue, not remote delivery or application.",
+              "properties": {
+                "accepted_bytes": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "attachment_id": {
+                  "type": "string"
+                },
+                "generation": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "attachment_written",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "attachment_id",
+                "generation",
+                "accepted_bytes"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "runtime": {
+                  "$ref": "#/schemas/success_response/$defs/RuntimeDescription"
+                },
+                "type": {
+                  "const": "runtime_description",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "runtime"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "incarnation": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "runtime_workspace_focused",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "incarnation",
+                "workspace_id"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
                 "availability": {
                   "$ref": "#/schemas/success_response/$defs/TerminalAvailability"
                 },
@@ -8827,10 +9887,151 @@
             }
           ]
         },
+        "RuntimeControlDescriptor": {
+          "properties": {
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "version"
+          ],
+          "type": "object"
+        },
+        "RuntimeDescription": {
+          "properties": {
+            "attachment_control": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AttachmentControlDescriptor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "attachment_input_fence": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AttachmentInputFenceDescriptor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "attachment_stream": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AttachmentStreamDescriptor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "embedded_attachment": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/EmbeddedAttachmentDescriptor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "focused_workspace_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "incarnation": {
+              "type": "string"
+            },
+            "protocol": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "runtime_control": {
+              "$ref": "#/schemas/success_response/$defs/RuntimeControlDescriptor"
+            },
+            "session": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            },
+            "workspaces": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/RuntimeWorkspaceInfo"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "runtime_control",
+            "incarnation",
+            "session",
+            "version",
+            "protocol",
+            "workspaces"
+          ],
+          "type": "object"
+        },
+        "RuntimeWorkspaceInfo": {
+          "properties": {
+            "git_branch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "label": {
+              "type": "string"
+            },
+            "tokens": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "maxProperties": 32,
+              "propertyNames": {
+                "pattern": "^[A-Za-z0-9_-]{1,32}$"
+              },
+              "type": "object"
+            },
+            "workspace_id": {
+              "type": "string"
+            },
+            "worktree": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/WorkspaceWorktreeInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "workspace_id",
+            "label"
+          ],
+          "type": "object"
+        },
         "ServerCapabilities": {
           "properties": {
             "detached_server_daemon": {
               "default": false,
+              "type": "boolean"
+            },
+            "embedded_app": {
+              "default": false,
+              "description": "Supports explicit embedded-app clients with shared session focus.",
               "type": "boolean"
             },
             "live_handoff": {

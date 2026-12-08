@@ -120,7 +120,7 @@ impl Fixture {
                         // Same pong shape as tests/cli/harness.rs::write_fake_pong.
                         json!({"id": request["id"], "result": {
                             "type": "pong", "version": "different-build-same-protocol", "protocol": 18,
-                            "capabilities": {"live_handoff": true, "detached_server_daemon": true}
+                            "capabilities": {"live_handoff": true, "detached_server_daemon": true, "embedded_app": true}
                         }})
                     } else if let Some(code) = reject {
                         json!({"id": request["id"], "error": {

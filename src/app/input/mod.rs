@@ -38,6 +38,7 @@ fn modified_url_click_modifier_matches_terminal_mouse_reporting() {
 
 mod clipboard;
 mod copy_mode;
+pub(crate) mod managed;
 mod modal;
 mod mouse;
 mod navigate;
@@ -756,6 +757,20 @@ fn app_for_mouse_test() -> App {
     app.state
         .compute_sidebar_sections(app.state.view.sidebar_rect);
     app
+}
+
+#[cfg(test)]
+fn display_mouse_test_view(app: &mut App, area: ratatui::layout::Rect) {
+    crate::ui::compute_view(&mut app.state, area);
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+            .unwrap();
+    terminal
+        .draw(|frame| {
+            crate::ui::render_with_runtime_registry(&app.state, &app.terminal_runtimes, frame)
+        })
+        .unwrap();
+    app.state.commit_integration_views_render();
 }
 
 #[cfg(test)]

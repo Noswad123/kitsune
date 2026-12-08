@@ -6,11 +6,7 @@ use ratatui::{
     Frame,
 };
 
-use super::sidebar::{
-    agent_panel_entries, agent_panel_entries_from, grouped_child_display_label,
-    next_entry_is_indented_workspace, workspace_list_entries_expanded, AgentPanelEntry,
-    WorkspaceListEntry,
-};
+use super::sidebar::{agent_panel_entries, agent_panel_entries_from, machines, AgentPanelEntry};
 use super::status::{agent_icon, state_dot};
 use super::text::{display_width_u16, truncate_end};
 use crate::app::state::{Palette, ToastKind, ToastNotification};
@@ -32,8 +28,10 @@ pub(crate) struct MobileSwitcherAreas {
     pub viewport: Rect,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MobileSwitcherTarget {
+    MachineHeader(machines::RuntimeId),
+    RemoteWorkspace(machines::WorkspaceIntent),
     NewWorkspace,
     Workspace(usize),
     NewTab,
@@ -107,16 +105,17 @@ fn mobile_agents_block_height(app: &AppState) -> usize {
 pub(crate) fn mobile_switcher_workspace_doc_range(
     app: &AppState,
     idx: usize,
-) -> std::ops::Range<usize> {
-    // Spaces render in grouped order, so a workspace's row position is its index
-    // in the entry list, not its raw array index.
-    let pos = workspace_list_entries_expanded(app)
-        .iter()
-        .position(|WorkspaceListEntry::Workspace { ws_idx, .. }| *ws_idx == idx)
-        .unwrap_or(idx);
-    // spaces sit after the agents block, then a title + "new workspace" row.
-    let start = mobile_agents_block_height(app) + 2 + pos * 2;
-    start..start + 2
+) -> Option<std::ops::Range<usize>> {
+    let id = &app.workspaces.get(idx)?.id;
+    let mut start = mobile_agents_block_height(app) + 1;
+    for row in machines::rows(app, true) {
+        if matches!(&row.kind, machines::RowKind::Workspace { intent, .. } if intent.target.runtime == machines::RuntimeId::Local && &intent.target.workspace == id)
+        {
+            return Some(start..start + usize::from(row.height));
+        }
+        start += usize::from(row.height);
+    }
+    None
 }
 
 pub(crate) fn mobile_switcher_max_scroll(app: &AppState) -> usize {
@@ -124,6 +123,120 @@ pub(crate) fn mobile_switcher_max_scroll(app: &AppState) -> usize {
 }
 
 pub(crate) fn mobile_switcher_target_at(
+    app: &AppState,
+    col: u16,
+    row: u16,
+) -> Option<MobileSwitcherTarget> {
+    let frame = app.displayed_machine_frame()?;
+    let (_, hit) = frame
+        .mobile
+        .iter()
+        .find(|(rect, _)| rect_contains(*rect, col, row))?;
+    match hit {
+        machines::MobileHit::Workspace(intent) => {
+            if intent.target.runtime == machines::RuntimeId::Local {
+                machines::actionable_local(app, intent).map(MobileSwitcherTarget::Workspace)
+            } else {
+                (app.machine_presentation
+                    .expanded
+                    .contains(&intent.target.runtime)
+                    && machines::validate_remote(&app.machine_inventories, intent))
+                .then(|| MobileSwitcherTarget::RemoteWorkspace(intent.clone()))
+            }
+        }
+        machines::MobileHit::Header {
+            runtime,
+            generation,
+        } => machines::valid_header(app, runtime, *generation)
+            .then(|| MobileSwitcherTarget::MachineHeader(runtime.clone())),
+        machines::MobileHit::Tab { owner, number } => {
+            let idx = machines::resolve_local(app, owner)?;
+            if app.active != Some(idx) {
+                return None;
+            }
+            app.workspaces[idx]
+                .tabs
+                .iter()
+                .position(|tab| tab.number == *number)
+                .map(MobileSwitcherTarget::Tab)
+        }
+        machines::MobileHit::NewTab { owner } => {
+            let idx = machines::resolve_local(app, owner)?;
+            (app.active == Some(idx)).then_some(MobileSwitcherTarget::NewTab)
+        }
+        machines::MobileHit::Other(target) => Some(target.clone()),
+    }
+}
+
+pub(crate) fn machine_frame_hits(app: &AppState) -> Vec<(Rect, machines::MobileHit)> {
+    let content = inset_for_left_scrollbar(mobile_switcher_areas(app).viewport);
+    let mut hits = Vec::new();
+    let active_owner = app
+        .active
+        .and_then(|idx| app.workspaces.get(idx))
+        .map(|ws| machines::WorkspaceIntent {
+            target: machines::WorkspaceRef {
+                runtime: machines::RuntimeId::Local,
+                workspace: ws.id.clone(),
+            },
+            generation: 0,
+        });
+    for y in content.y..content.bottom() {
+        let Some(target) = compute_mobile_switcher_target_at(app, content.x, y) else {
+            continue;
+        };
+        let hit = match target {
+            MobileSwitcherTarget::Workspace(idx) => {
+                machines::MobileHit::Workspace(machines::WorkspaceIntent {
+                    target: machines::WorkspaceRef {
+                        runtime: machines::RuntimeId::Local,
+                        workspace: app.workspaces[idx].id.clone(),
+                    },
+                    generation: 0,
+                })
+            }
+            MobileSwitcherTarget::RemoteWorkspace(intent) => machines::MobileHit::Workspace(intent),
+            MobileSwitcherTarget::Tab(idx) => {
+                let Some(owner) = active_owner.clone() else {
+                    continue;
+                };
+                let Some(number) = app
+                    .active
+                    .and_then(|ws| app.workspaces.get(ws))
+                    .and_then(|ws| ws.public_tab_number(idx))
+                else {
+                    continue;
+                };
+                machines::MobileHit::Tab { owner, number }
+            }
+            MobileSwitcherTarget::NewTab => {
+                let Some(owner) = active_owner.clone() else {
+                    continue;
+                };
+                machines::MobileHit::NewTab { owner }
+            }
+            MobileSwitcherTarget::MachineHeader(runtime) => {
+                let generation = if runtime == machines::RuntimeId::Local {
+                    0
+                } else {
+                    app.machine_inventories
+                        .iter()
+                        .find(|m| m.runtime == runtime)
+                        .map_or(0, |m| m.generation)
+                };
+                machines::MobileHit::Header {
+                    runtime,
+                    generation,
+                }
+            }
+            other => machines::MobileHit::Other(other),
+        };
+        hits.push((Rect::new(content.x, y, content.width, 1), hit));
+    }
+    hits
+}
+
+fn compute_mobile_switcher_target_at(
     app: &AppState,
     col: u16,
     row: u16,
@@ -164,22 +277,30 @@ pub(crate) fn mobile_switcher_target_at(
         }
     }
 
-    cursor += 1; // spaces title
     if doc_row == cursor {
         return Some(MobileSwitcherTarget::NewWorkspace);
     }
     cursor += 1;
-    // Spaces render in grouped (worktree-tree) order, which differs from raw
-    // array order, so map the clicked row to the entry's real workspace index.
-    let space_entries = workspace_list_entries_expanded(app);
-    let spaces_end = cursor + space_entries.len() * 2;
-    if doc_row >= cursor && doc_row < spaces_end {
-        let entry_idx = (doc_row - cursor) / 2;
-        return space_entries.get(entry_idx).map(
-            |WorkspaceListEntry::Workspace { ws_idx, .. }| MobileSwitcherTarget::Workspace(*ws_idx),
-        );
+    for row in machines::rows(app, true) {
+        let end = cursor + usize::from(row.height);
+        if doc_row >= cursor && doc_row < end {
+            return match row.kind {
+                machines::RowKind::Header { runtime, .. } => {
+                    Some(MobileSwitcherTarget::MachineHeader(runtime))
+                }
+                machines::RowKind::Status { .. } => None,
+                machines::RowKind::Workspace { intent, .. } => {
+                    if intent.target.runtime == machines::RuntimeId::Local {
+                        machines::resolve_local(app, &intent).map(MobileSwitcherTarget::Workspace)
+                    } else {
+                        machines::validate_remote(&app.machine_inventories, &intent)
+                            .then_some(MobileSwitcherTarget::RemoteWorkspace(intent))
+                    }
+                }
+            };
+        }
+        cursor = end;
     }
-    cursor = spaces_end;
 
     if let Some(ws) = app.active.and_then(|idx| app.workspaces.get(idx)) {
         cursor += 1; // tabs title
@@ -442,7 +563,10 @@ fn render_close_button(app: &AppState, frame: &mut Frame, area: Rect) {
 fn mobile_switcher_content_height(app: &AppState) -> usize {
     // Derive spaces height from the same entry list the render/hit-test use so
     // the three never disagree.
-    let spaces_h = 2 + workspace_list_entries_expanded(app).len() * 2;
+    let spaces_h = 1 + machines::rows(app, true)
+        .iter()
+        .map(|row| usize::from(row.height))
+        .sum::<usize>();
     let tabs_h = app
         .active
         .and_then(|idx| app.workspaces.get(idx))
@@ -550,16 +674,6 @@ fn render_mobile_switcher_content(
         }
     }
 
-    render_section_title_at(
-        frame,
-        viewport,
-        content,
-        doc_y,
-        app.mobile_switcher_scroll,
-        "spaces",
-        p,
-    );
-    doc_y += 1;
     render_action_row_at(
         frame,
         viewport,
@@ -570,25 +684,65 @@ fn render_mobile_switcher_content(
         p,
     );
     doc_y += 1;
-    let space_entries = workspace_list_entries_expanded(app);
-    for (entry_idx, WorkspaceListEntry::Workspace { ws_idx, indented }) in
-        space_entries.iter().enumerate()
-    {
-        let Some(ws) = app.workspaces.get(*ws_idx) else {
-            continue;
+    let machine_rows = machines::rows(app, true);
+    for (entry_idx, row) in machine_rows.iter().enumerate() {
+        let (intent, summary) = match &row.kind {
+            machines::RowKind::Header {
+                label,
+                folded,
+                active,
+                ..
+            } => {
+                let title = format!(
+                    "{} {label}{}",
+                    if *folded { "▸" } else { "▾" },
+                    if *active { " *" } else { "" }
+                );
+                render_section_title_at(
+                    frame,
+                    viewport,
+                    content,
+                    doc_y,
+                    app.mobile_switcher_scroll,
+                    &title,
+                    p,
+                );
+                doc_y += 1;
+                continue;
+            }
+            machines::RowKind::Status { message, .. } => {
+                render_one_line_item(
+                    frame,
+                    viewport,
+                    content,
+                    doc_y,
+                    app.mobile_switcher_scroll,
+                    ratatui::style::Color::Reset,
+                    Line::from(Span::styled(
+                        crate::annotations::render_text(message, content.width as usize),
+                        Style::default().fg(p.overlay0),
+                    )),
+                );
+                doc_y += 1;
+                continue;
+            }
+            machines::RowKind::Workspace {
+                intent, summary, ..
+            } => (intent, summary),
         };
-        let active = Some(*ws_idx) == app.active;
-        let selected = *ws_idx == app.selected;
+        let indented = summary.indented;
+        let active = summary.active;
+        let selected = summary.selected;
         let bg = mobile_item_bg(selected, active, p);
-        let (state, seen) = ws.aggregate_state(&app.terminals);
+        let (state, seen) = (summary.state, summary.seen);
         let (dot, dot_style) = state_dot(state, seen, p);
 
         let mut title_spans = vec![Span::styled("  ", Style::default().bg(bg))];
         // Worktrees of the same space render as branches off their parent, so a
         // child gets an L/T connector on its name row and a matching vertical
         // continuation on its detail row.
-        let detail_prefix = if *indented {
-            let last_child = !next_entry_is_indented_workspace(&space_entries, entry_idx);
+        let detail_prefix = if indented {
+            let last_child = !matches!(machine_rows.get(entry_idx + 1).map(|r| &r.kind), Some(machines::RowKind::Workspace { summary, .. }) if summary.indented);
             title_spans.push(Span::styled(
                 if last_child { "└─ " } else { "├─ " },
                 Style::default().fg(p.overlay0).bg(bg),
@@ -604,19 +758,10 @@ fn render_mobile_switcher_content(
 
         title_spans.push(Span::styled(dot, dot_style.bg(bg)));
         title_spans.push(Span::styled(" ", Style::default().bg(bg)));
-        let raw_label = ws.display_name_from(&app.terminals, terminal_runtimes);
-        let name = if *indented {
-            grouped_child_display_label(
-                &raw_label,
-                ws.branch().as_deref(),
-                ws.custom_name.is_some(),
-            )
-        } else {
-            raw_label
-        };
-        let name_budget = content.width.saturating_sub(if *indented { 8 } else { 5 }) as usize;
+        let name = &summary.label;
+        let name_budget = content.width.saturating_sub(if indented { 8 } else { 5 }) as usize;
         title_spans.push(Span::styled(
-            truncate_end(&name, name_budget),
+            truncate_end(name, name_budget),
             Style::default()
                 .fg(p.text)
                 .bg(bg)
@@ -625,8 +770,11 @@ fn render_mobile_switcher_content(
 
         let detail = format!(
             "{detail_prefix}{} · {}",
-            ws.branch().unwrap_or_else(|| "shell".into()),
-            mobile_tab_status(ws)
+            summary.branch.as_deref().unwrap_or("shell"),
+            machines::resolve_local(app, intent)
+                .and_then(|idx| app.workspaces.get(idx))
+                .map(mobile_tab_status)
+                .unwrap_or_default()
         );
         render_two_line_item(
             frame,
@@ -1058,6 +1206,206 @@ mod tests {
         ws
     }
 
+    fn display_switcher(app: &mut AppState) {
+        app.view.layout = crate::app::state::ViewLayout::Mobile;
+        app.mode = crate::app::Mode::Navigate;
+        app.compute_integration_views_snapshot(std::time::Instant::now());
+        let screen = mobile_screen_rect(app);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
+            screen.right(),
+            screen.bottom(),
+        ))
+        .unwrap();
+        terminal
+            .draw(|frame| render_mobile_panel(app, &TerminalRuntimeRegistry::new(), frame, screen))
+            .unwrap();
+        app.commit_integration_views_render();
+    }
+
+    #[test]
+    fn mobile_displayed_machine_hits_survive_undisplayed_projection_without_becoming_local() {
+        for status in [
+            machines::ConnectionStatus::Ready,
+            machines::ConnectionStatus::Disconnected,
+            machines::ConnectionStatus::Unsupported("contract".into()),
+        ] {
+            let mut app = AppState::test_new();
+            app.workspaces = vec![crate::workspace::Workspace::test_new("local")];
+            app.active = Some(0);
+            app.view.mobile_header_rect = Rect::new(0, 0, 40, 2);
+            app.view.terminal_area = Rect::new(0, 2, 40, 28);
+            let mut remote = machines::local_inventory(&app, true);
+            remote.runtime = machines::RuntimeId::Remote {
+                endpoint: "one".into(),
+                session: "session".into(),
+                incarnation: "boot".into(),
+            };
+            remote.generation = 7;
+            remote.status = status.clone();
+            let runtime = remote.runtime.clone();
+            app.machine_inventories.push(remote);
+            app.machine_presentation.expanded.insert(runtime.clone());
+            app.mode = crate::app::Mode::Navigate;
+            app.view.layout = crate::app::state::ViewLayout::Mobile;
+            app.compute_integration_views_snapshot(std::time::Instant::now());
+            assert!(
+                mobile_switcher_target_at(&app, 2, 3).is_none(),
+                "computed is not displayed"
+            );
+            display_switcher(&mut app);
+            let old_hits = app.displayed_machine_frame().unwrap().mobile.clone();
+            let remote_start = old_hits
+                .iter()
+                .find_map(|(rect, hit)| {
+                    matches!(hit, machines::MobileHit::Header { runtime: id, .. } if *id == runtime)
+                        .then_some(rect.y)
+                })
+                .unwrap();
+            app.workspaces.extend(
+                (0..8).map(|n| crate::workspace::Workspace::test_new(&format!("appended-{n}"))),
+            );
+            app.compute_integration_views_snapshot(std::time::Instant::now());
+            assert_eq!(
+                mobile_switcher_target_at(&app, 2, remote_start),
+                Some(MobileSwitcherTarget::MachineHeader(runtime.clone()))
+            );
+            for y in remote_start..remote_start + 3 {
+                assert!(!matches!(
+                    mobile_switcher_target_at(&app, 2, y),
+                    Some(MobileSwitcherTarget::Workspace(_))
+                ));
+            }
+            if status == machines::ConnectionStatus::Ready {
+                assert!(matches!(
+                    mobile_switcher_target_at(&app, 2, remote_start + 1),
+                    Some(MobileSwitcherTarget::RemoteWorkspace(_))
+                ));
+                app.machine_inventories[0].workspaces.clear();
+                assert!(mobile_switcher_target_at(&app, 2, remote_start + 1).is_none());
+            }
+            app.machine_inventories[0].generation += 1;
+            assert!(mobile_switcher_target_at(&app, 2, remote_start).is_none());
+            assert!(mobile_switcher_target_at(&app, 2, remote_start + 1).is_none());
+        }
+    }
+
+    #[test]
+    fn mobile_local_hit_uses_displayed_id_after_reorder_and_rejects_deletion() {
+        let mut app = AppState::test_new();
+        app.workspaces = ["a", "b"].map(crate::workspace::Workspace::test_new).into();
+        app.view.mobile_header_rect = Rect::new(0, 0, 40, 2);
+        app.view.terminal_area = Rect::new(0, 2, 40, 28);
+        display_switcher(&mut app);
+        let y = mobile_switcher_areas(&app).viewport.y
+            + mobile_switcher_workspace_doc_range(&app, 1).unwrap().start as u16;
+        app.workspaces.swap(0, 1);
+        app.compute_integration_views_snapshot(std::time::Instant::now());
+        assert_eq!(
+            mobile_switcher_target_at(&app, 2, y),
+            Some(MobileSwitcherTarget::Workspace(0))
+        );
+        app.workspaces.remove(0);
+        assert!(mobile_switcher_target_at(&app, 2, y).is_none());
+    }
+
+    #[test]
+    fn displayed_mobile_tabs_and_create_revalidate_owner_and_stable_tab_number() {
+        let mut app = AppState::test_new();
+        let mut first = crate::workspace::Workspace::test_new("first");
+        first.test_add_tab(Some("same"));
+        first.test_add_tab(Some("same"));
+        first.active_tab = 0;
+        let mut second = crate::workspace::Workspace::test_new("second");
+        second.test_add_tab(Some("same"));
+        app.workspaces = vec![first, second];
+        app.active = Some(0);
+        app.view.mobile_header_rect = Rect::new(0, 0, 40, 2);
+        app.view.terminal_area = Rect::new(0, 2, 40, 28);
+        display_switcher(&mut app);
+        let frame = app.displayed_machine_frame().unwrap();
+        let tab = frame
+            .mobile
+            .iter()
+            .find_map(|(rect, hit)| {
+                matches!(hit, machines::MobileHit::Tab { number: 2, .. }).then_some(*rect)
+            })
+            .unwrap();
+        let create = frame
+            .mobile
+            .iter()
+            .find_map(|(rect, hit)| {
+                matches!(hit, machines::MobileHit::NewTab { .. }).then_some(*rect)
+            })
+            .unwrap();
+        let workspace = frame
+            .mobile
+            .iter()
+            .find_map(|(rect, hit)| {
+                matches!(hit, machines::MobileHit::Workspace(_)).then_some(*rect)
+            })
+            .unwrap();
+        assert_eq!(
+            mobile_switcher_target_at(&app, tab.x, tab.y),
+            Some(MobileSwitcherTarget::Tab(1))
+        );
+        app.active = Some(1);
+        app.compute_integration_views_snapshot(std::time::Instant::now());
+        assert!(mobile_switcher_target_at(&app, tab.x, tab.y).is_none());
+        assert!(mobile_switcher_target_at(&app, create.x, create.y).is_none());
+        app.active = Some(0);
+        app.workspaces[0].tabs.swap(1, 2);
+        app.compute_integration_views_snapshot(std::time::Instant::now());
+        assert_eq!(
+            mobile_switcher_target_at(&app, tab.x, tab.y),
+            Some(MobileSwitcherTarget::Tab(2))
+        );
+        app.workspaces[0].tabs.remove(2);
+        assert!(mobile_switcher_target_at(&app, tab.x, tab.y).is_none());
+        assert_eq!(
+            mobile_switcher_target_at(&app, create.x, create.y),
+            Some(MobileSwitcherTarget::NewTab)
+        );
+        // Folding the machine immediately blocks its old workspace rows, but
+        // the separately reachable tabs/create controls keep their own owner.
+        machines::toggle(&mut app, &machines::RuntimeId::Local);
+        assert!(mobile_switcher_target_at(&app, workspace.x, workspace.y).is_none());
+        assert_eq!(
+            mobile_switcher_target_at(&app, create.x, create.y),
+            Some(MobileSwitcherTarget::NewTab)
+        );
+        app.workspaces.remove(0);
+        app.active = Some(0);
+        assert!(mobile_switcher_target_at(&app, create.x, create.y).is_none());
+    }
+
+    #[test]
+    fn mobile_fence_includes_entire_surface_not_only_empty_sidebar_rect() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![crate::workspace::Workspace::test_new("local")];
+        app.active = Some(0);
+        app.view.mobile_header_rect = Rect::new(0, 0, 40, 2);
+        app.view.terminal_area = Rect::new(0, 2, 40, 28);
+        display_switcher(&mut app);
+        let old_sidebar = app.view.sidebar_rect;
+        let old = app
+            .displayed_machine_frame()
+            .unwrap()
+            .mobile
+            .iter()
+            .find_map(|(rect, hit)| {
+                matches!(hit, machines::MobileHit::Workspace(_)).then_some(*rect)
+            })
+            .unwrap();
+        app.view.mobile_header_rect.width = 36;
+        app.view.terminal_area = Rect::new(0, 2, 36, 10);
+        app.compute_integration_views_snapshot(std::time::Instant::now());
+        assert_eq!(app.view.sidebar_rect, old_sidebar);
+        assert!(app.displayed_machine_frame().is_none());
+        assert!(mobile_switcher_target_at(&app, old.x, old.y).is_none());
+        display_switcher(&mut app);
+        assert!(app.displayed_machine_frame().is_some());
+    }
+
     #[test]
     fn switcher_spaces_follow_grouped_worktree_order() {
         let mut app = crate::app::state::AppState::test_new();
@@ -1074,18 +1422,29 @@ mod tests {
         // Grouped order pulls the worktree (idx 2) up under its parent (idx 0),
         // ahead of the unrelated "other" workspace (idx 1): rows are main,
         // feature, other.
-        assert_eq!(mobile_switcher_workspace_doc_range(&app, 2).start, 4);
-        assert_eq!(mobile_switcher_workspace_doc_range(&app, 1).start, 6);
+        assert_eq!(
+            mobile_switcher_workspace_doc_range(&app, 2).unwrap().start,
+            4
+        );
+        assert_eq!(
+            mobile_switcher_workspace_doc_range(&app, 1).unwrap().start,
+            6
+        );
 
         let viewport = mobile_switcher_areas(&app).viewport;
         // The second space row on screen is the worktree, not workspaces[1].
+        display_switcher(&mut app);
         let hit = mobile_switcher_target_at(&app, viewport.x + 2, viewport.y + 4);
         assert_eq!(hit, Some(MobileSwitcherTarget::Workspace(2)));
 
         // Mobile ignores collapse: even with the space folded on desktop, the
         // worktree child still renders in the same position.
         app.collapsed_space_keys.insert("repo-key".to_string());
-        assert_eq!(mobile_switcher_workspace_doc_range(&app, 2).start, 4);
+        display_switcher(&mut app);
+        assert_eq!(
+            mobile_switcher_workspace_doc_range(&app, 2).unwrap().start,
+            4
+        );
         let hit = mobile_switcher_target_at(&app, viewport.x + 2, viewport.y + 4);
         assert_eq!(hit, Some(MobileSwitcherTarget::Workspace(2)));
     }
@@ -1099,7 +1458,148 @@ mod tests {
 
         // No attached terminals -> no agents -> no agents header, spaces lead.
         assert_eq!(agent_panel_entries(&app).len(), 0);
-        assert_eq!(mobile_switcher_workspace_doc_range(&app, 0).start, 2);
+        assert_eq!(
+            mobile_switcher_workspace_doc_range(&app, 0).unwrap().start,
+            2
+        );
+    }
+
+    #[test]
+    fn switcher_machine_fold_hides_active_children_but_keeps_tabs_create_and_menu() {
+        let mut app = crate::app::AppState::test_new();
+        app.workspaces = vec![
+            worktree_workspace("main", "repo", false),
+            worktree_workspace("child", "repo", true),
+        ];
+        app.active = Some(0);
+        app.selected = 0;
+        app.mode = crate::app::Mode::Navigate;
+        app.view.mobile_header_rect = Rect::new(0, 0, 40, 2);
+        app.view.terminal_area = Rect::new(0, 2, 40, 28);
+        app.collapsed_space_keys.insert("repo".into());
+        let viewport = mobile_switcher_areas(&app).viewport;
+        assert!(mobile_switcher_workspace_doc_range(&app, 1).is_some());
+        machines::toggle(&mut app, &machines::RuntimeId::Local);
+        display_switcher(&mut app);
+        assert!(mobile_switcher_workspace_doc_range(&app, 0).is_none());
+        assert!(mobile_switcher_workspace_doc_range(&app, 1).is_none());
+        assert!(mobile_switcher_workspace_doc_range(&app, 99).is_none());
+        assert_eq!(
+            mobile_switcher_target_at(&app, 2, viewport.y),
+            Some(MobileSwitcherTarget::NewWorkspace)
+        );
+        assert_eq!(
+            mobile_switcher_target_at(&app, 2, viewport.y + 1),
+            Some(MobileSwitcherTarget::MachineHeader(
+                machines::RuntimeId::Local
+            ))
+        );
+        let targets = (viewport.y..viewport.bottom())
+            .filter_map(|y| mobile_switcher_target_at(&app, 2, y))
+            .collect::<Vec<_>>();
+        assert!(targets.contains(&MobileSwitcherTarget::NewTab));
+        assert!(targets.contains(&MobileSwitcherTarget::Tab(0)));
+        assert!(targets.contains(&MobileSwitcherTarget::Menu(0)));
+        assert_eq!(app.active, Some(0));
+        assert_eq!(app.selected, 0);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_mobile_switcher_content(
+                    &app,
+                    &TerminalRuntimeRegistry::new(),
+                    frame,
+                    viewport,
+                )
+            })
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("Local *"));
+        assert!(!text.contains("child"));
+        assert!(app
+            .collapsed_sidebar_sections
+            .contains(&super::super::sidebar::sections::SectionId::Spaces));
+    }
+
+    #[test]
+    fn mobile_remote_rows_use_qualified_intents_and_do_not_share_local_indices() {
+        let mut app = crate::app::AppState::test_new();
+        app.workspaces = vec![crate::workspace::Workspace::test_new("same")];
+        app.active = Some(0);
+        app.selected = 0;
+        app.view.mobile_header_rect = Rect::new(0, 0, 40, 2);
+        app.view.terminal_area = Rect::new(0, 2, 40, 28);
+        let mut remote = machines::local_inventory(&app, true);
+        remote.runtime = machines::RuntimeId::Remote {
+            endpoint: "host".into(),
+            session: "session".into(),
+            incarnation: "boot".into(),
+        };
+        remote.generation = 42;
+        remote.active = false;
+        let remote_id = remote.runtime.clone();
+        app.machine_inventories.push(remote);
+        // Default remote fold hides even an active-marked child summary.
+        let viewport = mobile_switcher_areas(&app).viewport;
+        display_switcher(&mut app);
+        let targets = (viewport.y..viewport.bottom())
+            .filter_map(|y| mobile_switcher_target_at(&app, 2, y))
+            .collect::<Vec<_>>();
+        assert!(targets.contains(&MobileSwitcherTarget::MachineHeader(remote_id.clone())));
+        assert!(!targets
+            .iter()
+            .any(|t| matches!(t, MobileSwitcherTarget::RemoteWorkspace(_))));
+        machines::toggle(&mut app, &remote_id);
+        display_switcher(&mut app);
+        let targets = (viewport.y..viewport.bottom())
+            .filter_map(|y| mobile_switcher_target_at(&app, 2, y))
+            .collect::<Vec<_>>();
+        let intent = targets
+            .iter()
+            .find_map(|t| match t {
+                MobileSwitcherTarget::RemoteWorkspace(intent) => Some(intent),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(intent.target.runtime, remote_id);
+        assert_eq!(intent.target.workspace, app.workspaces[0].id);
+        assert_eq!(intent.generation, 42);
+        assert!(machines::resolve_local(&app, intent).is_none());
+        assert!(machines::validate_remote(&app.machine_inventories, intent));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_mobile_switcher_content(
+                    &app,
+                    &TerminalRuntimeRegistry::new(),
+                    frame,
+                    viewport,
+                )
+            })
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert_eq!(text.matches("Local").count(), 2); // same label, distinct runtime identities
+        let remote_row = app.displayed_machine_frame().unwrap().mobile.iter().find_map(|(rect, hit)|
+            matches!(hit, machines::MobileHit::Workspace(intent) if intent.target.runtime == remote_id).then_some(*rect)).unwrap();
+        machines::toggle(&mut app, &remote_id);
+        assert!(
+            mobile_switcher_target_at(&app, remote_row.x, remote_row.y).is_none(),
+            "a folded machine cannot activate an old displayed child"
+        );
     }
 
     #[test]

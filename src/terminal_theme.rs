@@ -162,6 +162,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rgb_colors_require_exactly_three_valid_components() {
+        assert_eq!(
+            parse_rgb_color("rgb:f/80/8000"),
+            Some(RgbColor {
+                r: 255,
+                g: 128,
+                b: 128,
+            })
+        );
+        for value in [
+            "rgb:",
+            "rgb:12/34",
+            "rgb:12/34/56/",
+            "rgb:12/34/56/78",
+            "rgb:/34/56",
+            "rgb:12//56",
+            "rgb:12/34/gg",
+            "rgb:12345/34/56",
+        ] {
+            assert_eq!(parse_rgb_color(value), None, "{value}");
+        }
+    }
+
+    #[test]
     fn parses_st_terminated_rgb_response() {
         let parsed = parse_default_color_response("\x1b]10;rgb:cccc/dddd/eeee\x1b\\");
         assert_eq!(
