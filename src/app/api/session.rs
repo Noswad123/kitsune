@@ -147,7 +147,7 @@ mod tests {
             snapshot.integration_views,
             Some(crate::api::schema::IntegrationViewsInfo {
                 version: 1,
-                supported_versions: Some(vec![1, 2, 3]),
+                supported_versions: Some(vec![1, 2, 3, 4]),
                 sources: Vec::new(),
             })
         );

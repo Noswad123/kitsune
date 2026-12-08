@@ -1125,6 +1125,31 @@ impl App {
         else {
             return pane_not_found(id, &params.pane_id);
         };
+        if let Some(expected) = &params.expected_terminal {
+            let matches = expected.valid()
+                && terminal_id.to_string() == expected.terminal_id
+                && self
+                    .navigation_target(&expected.terminal_id)
+                    .is_ok_and(|target| {
+                        target
+                            .attachment
+                            .is_some_and(|(ws, _, pane)| ws == ws_idx && pane == pane_id)
+                    })
+                && self
+                    .terminal_runtimes
+                    .get(&terminal_id)
+                    .is_some_and(|runtime| {
+                        !runtime.process_exited()
+                            && runtime.runtime_generation() == expected.runtime_generation
+                    });
+            if !matches {
+                return encode_error(
+                    id,
+                    "terminal_target_changed",
+                    "expected live terminal incarnation is no longer attached to this pane",
+                );
+            }
+        }
         let Some(terminal) = self.state.terminals.get_mut(&terminal_id) else {
             return pane_not_found(id, &params.pane_id);
         };

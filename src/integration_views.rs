@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use crate::api::schema::{
     IntegrationViewIntent, IntegrationViewItem, IntegrationViewSourceInfo, IntegrationViewsInfo,
-    ViewIntents, ViewOpenParams, ViewOpened, ViewOwnerParams, ViewReplaceParams, ViewReplaced,
+    TerminalReference, ViewIntents, ViewOpenParams, ViewOpened, ViewOwnerParams, ViewReplaceParams,
+    ViewReplaced,
 };
 use crate::terminal::TerminalId;
 
@@ -39,6 +40,7 @@ struct Owner {
     deadline: Instant,
     revision: u64,
     items: Vec<IntegrationViewItem>,
+    target_bindings: HashMap<String, u64>,
     intents: VecDeque<IntegrationViewIntent>,
 }
 
@@ -95,10 +97,31 @@ impl IntegrationViewsState {
         })
     }
 
+    pub(crate) fn target_binding_revision(
+        &self,
+        source: &str,
+        epoch: &str,
+        item_id: &str,
+        target: &TerminalReference,
+        now: Instant,
+    ) -> Option<u64> {
+        let owner = self.owners.get(source)?;
+        if now >= owner.deadline
+            || owner.epoch != epoch
+            || !owner
+                .items
+                .iter()
+                .any(|item| item.id == item_id && item.terminal_target.as_ref() == Some(target))
+        {
+            return None;
+        }
+        owner.target_bindings.get(item_id).copied()
+    }
+
     pub(crate) fn descriptor(&self, now: Instant) -> IntegrationViewsInfo {
         IntegrationViewsInfo {
             version: 1,
-            supported_versions: Some(vec![1, 2, 3]),
+            supported_versions: Some(vec![1, 2, 3, 4]),
             sources: self
                 .sources
                 .iter()
@@ -144,7 +167,7 @@ impl IntegrationViewsState {
     ) -> Result<ViewOpened, &'static str> {
         self.expire(now);
         self.check_source(&params.source)?;
-        if !matches!(params.version, 1..=3) {
+        if !matches!(params.version, 1..=4) {
             return Err("integration_view_unsupported_version");
         }
         if self.owners.contains_key(&params.source) {
@@ -161,6 +184,7 @@ impl IntegrationViewsState {
                 deadline: now + TTL,
                 revision: 0,
                 items: Vec::new(),
+                target_bindings: HashMap::new(),
                 intents: VecDeque::new(),
             },
         );
@@ -188,11 +212,33 @@ impl IntegrationViewsState {
         if params.items.iter().any(|item| {
             (owner.version == 1 && item.presentation.is_some())
                 || (owner.version < 3 && item.information.is_some())
+                || (owner.version < 4 && item.terminal_target.is_some())
         }) {
             return Err("integration_view_invalid_frame");
         }
         validate_frame(&params.items)?;
+        // Only accepted frames advance continuity. Reappearance must never revive an old token.
+        let target_bindings = params
+            .items
+            .iter()
+            .filter_map(|item| {
+                let target = item.terminal_target.as_ref()?;
+                let revision = owner
+                    .target_bindings
+                    .get(&item.id)
+                    .filter(|_| {
+                        owner.items.iter().any(|previous| {
+                            previous.id == item.id
+                                && previous.terminal_target.as_ref() == Some(target)
+                        })
+                    })
+                    .copied()
+                    .unwrap_or(params.revision);
+                Some((item.id.clone(), revision))
+            })
+            .collect();
         owner.items.clone_from(&params.items);
+        owner.target_bindings = target_bindings;
         owner.revision = params.revision;
         owner.intents.clear();
         owner.deadline = now + TTL;
@@ -296,6 +342,7 @@ fn validate_frame(items: &[IntegrationViewItem]) -> Result<(), &'static str> {
             }
         }
         if !valid_text(&item.id, 128, true)
+            || item.terminal_target.as_ref().is_some_and(|t| !t.valid())
             || !valid_text(&item.label, 160, true)
             || !valid_text(&item.detail, 512, false)
             || item
@@ -311,6 +358,13 @@ fn validate_frame(items: &[IntegrationViewItem]) -> Result<(), &'static str> {
             .and_then(|bytes| bytes.checked_add(item.label.len()))
             .and_then(|bytes| bytes.checked_add(item.detail.len()))
             .and_then(|bytes| bytes.checked_add(information_bytes))
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    item.terminal_target
+                        .as_ref()
+                        .map_or(0, |t| t.terminal_id.len() + t.runtime_generation.len()),
+                )
+            })
             .and_then(|bytes| {
                 bytes.checked_add(item.presentation.as_ref().map_or(0, |p| p.label.len()))
             })
@@ -328,6 +382,277 @@ mod profile_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn binding_fixture(
+        now: Instant,
+    ) -> (IntegrationViewsState, ViewReplaceParams, TerminalReference) {
+        let mut state = IntegrationViewsState::new(vec!["coven".into()]);
+        let opened = state
+            .open(
+                &ViewOpenParams {
+                    source: "coven".into(),
+                    version: 4,
+                },
+                now,
+            )
+            .unwrap();
+        let owner = ViewOwnerParams {
+            source: "coven".into(),
+            lease: opened.lease,
+            epoch: opened.epoch,
+        };
+        let target = TerminalReference {
+            terminal_id: "terminal-a".into(),
+            runtime_generation: "generation-a".into(),
+        };
+        let mut params = frame(&owner, 7);
+        params.items[0].terminal_target = Some(target.clone());
+        (state, params, target)
+    }
+
+    #[test]
+    fn target_binding_continuity_tokens_follow_only_continuous_exact_targets() {
+        let now = Instant::now();
+        let (mut state, mut params, target) = binding_fixture(now);
+        let original = params.items[0].clone();
+        let mut other = original.clone();
+        other.id = "unrelated".into();
+        for (revision, change, expected) in [
+            (7, "original", Some(7)),
+            (8, "metadata", Some(7)),
+            (9, "unrelated", Some(7)),
+            (10, "target-b", Some(10)),
+            (11, "original", Some(11)),
+            (12, "targetless", None),
+            (13, "original", Some(13)),
+            (14, "removed", None),
+            (15, "original", Some(15)),
+        ] {
+            params.revision = revision;
+            params.items = vec![original.clone(), other.clone()];
+            match change {
+                "metadata" => {
+                    params.items[0].label = "new label".into();
+                    params.items[0].detail = "Evidence age: 2s".into();
+                    params.items[0].information =
+                        Some(crate::api::schema::IntegrationViewInformation {
+                            activity: vec!["Evidence age: 2s".into()],
+                            ..Default::default()
+                        });
+                    params.items[0].presentation =
+                        Some(crate::api::schema::IntegrationViewPresentation {
+                            label: "new caption".into(),
+                            status: Some(crate::api::schema::IntegrationViewStatus::Success),
+                        });
+                }
+                "unrelated" => {
+                    params.items[1].label = "unrelated change".into();
+                }
+                "target-b" => {
+                    params.items[0]
+                        .terminal_target
+                        .as_mut()
+                        .unwrap()
+                        .runtime_generation = "generation-b".into();
+                }
+                "targetless" => params.items[0].terminal_target = None,
+                "removed" => {
+                    params.items.remove(0);
+                }
+                _ => {}
+            }
+            state.replace(&params, now).unwrap();
+            assert_eq!(
+                state.owners["coven"].target_bindings.get("same").copied(),
+                expected,
+                "{change}"
+            );
+            let current_target = params
+                .items
+                .iter()
+                .find(|item| item.id == "same")
+                .and_then(|item| item.terminal_target.as_ref());
+            if let Some(current_target) = current_target {
+                assert_eq!(
+                    state.target_binding_revision(
+                        "coven",
+                        &params.epoch,
+                        "same",
+                        current_target,
+                        now
+                    ),
+                    expected
+                );
+            }
+            assert_eq!(
+                state.target_binding_revision("coven", &params.epoch, "same", &target, now),
+                if change == "target-b" { None } else { expected }
+            );
+            assert_eq!(
+                state.target_binding_revision("coven", &params.epoch, "unrelated", &target, now),
+                Some(7)
+            );
+        }
+    }
+
+    #[test]
+    fn target_binding_continuity_rejected_frames_and_live_poll_preserve_tokens() {
+        let now = Instant::now();
+        let (mut state, mut params, target) = binding_fixture(now);
+        state.replace(&params, now).unwrap();
+        params.revision = 8;
+        params.items[0].label = "x".repeat(161);
+        params.items[0].terminal_target = None;
+        assert_eq!(
+            state.replace(&params, now + Duration::from_secs(4)),
+            Err("integration_view_invalid_frame")
+        );
+        assert_eq!(state.owners["coven"].revision, 7);
+        assert_eq!(state.owners["coven"].deadline, now + TTL);
+        assert_eq!(
+            state.target_binding_revision("coven", &params.epoch, "same", &target, now),
+            Some(7)
+        );
+        params.revision = 7;
+        assert_eq!(
+            state.replace(&params, now),
+            Err("integration_view_stale_revision")
+        );
+        let owner = ViewOwnerParams {
+            source: params.source.clone(),
+            lease: params.lease.clone(),
+            epoch: params.epoch.clone(),
+        };
+        state.poll(&owner, now + Duration::from_secs(4)).unwrap();
+        assert_eq!(
+            state.target_binding_revision(
+                "coven",
+                &owner.epoch,
+                "same",
+                &target,
+                now + Duration::from_secs(6)
+            ),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn target_binding_continuity_expiry_precedes_poll_replace_and_reopen() {
+        for poll in [false, true] {
+            let now = Instant::now();
+            let expired = now + TTL;
+            let (mut state, mut params, target) = binding_fixture(now);
+            state.replace(&params, now).unwrap();
+            let old_epoch = params.epoch.clone();
+            assert_eq!(
+                state.target_binding_revision("coven", &old_epoch, "same", &target, expired),
+                None
+            );
+            assert!(state.owners.contains_key("coven")); // No timer cleanup has run.
+            if poll {
+                assert!(state
+                    .poll(
+                        &ViewOwnerParams {
+                            source: params.source.clone(),
+                            lease: params.lease.clone(),
+                            epoch: old_epoch.clone()
+                        },
+                        expired
+                    )
+                    .is_err());
+            } else {
+                params.revision = 8;
+                assert!(state.replace(&params, expired).is_err());
+            }
+            assert!(!state.owners.contains_key("coven"));
+            let opened = state
+                .open(
+                    &ViewOpenParams {
+                        source: "coven".into(),
+                        version: 4,
+                    },
+                    expired,
+                )
+                .unwrap();
+            assert_ne!(opened.epoch, old_epoch);
+            params.lease = opened.lease;
+            params.epoch = opened.epoch;
+            params.revision = 7;
+            state.replace(&params, expired).unwrap();
+            assert_eq!(
+                state.target_binding_revision("coven", &old_epoch, "same", &target, expired),
+                None
+            );
+            assert_eq!(
+                state.target_binding_revision("coven", &params.epoch, "same", &target, expired),
+                Some(7)
+            );
+        }
+    }
+
+    #[test]
+    fn v4_target_profile_is_versioned_atomic_and_included_in_frame_budget() {
+        for version in 1..=4 {
+            let now = Instant::now();
+            let mut state = IntegrationViewsState::new(vec!["coven".into()]);
+            let opened = state
+                .open(
+                    &ViewOpenParams {
+                        source: "coven".into(),
+                        version,
+                    },
+                    now,
+                )
+                .unwrap();
+            let owner = ViewOwnerParams {
+                source: "coven".into(),
+                lease: opened.lease,
+                epoch: opened.epoch,
+            };
+            state.replace(&frame(&owner, 1), now).unwrap();
+            assert!(state.owners["coven"].target_bindings.is_empty());
+            state.activate("coven", &owner.epoch, 1, "same", now);
+            let mut next = frame(&owner, 2);
+            next.items[0].terminal_target = Some(crate::api::schema::TerminalReference {
+                terminal_id: "t".into(),
+                runtime_generation: "g".into(),
+            });
+            let result = state.replace(&next, now + Duration::from_secs(4));
+            if version < 4 {
+                assert_eq!(result, Err("integration_view_invalid_frame"));
+                assert_eq!(state.owners["coven"].revision, 1);
+                assert_eq!(state.owners["coven"].deadline, now + TTL);
+                assert_eq!(state.owners["coven"].intents.len(), 1);
+            } else {
+                result.unwrap();
+                assert_eq!(state.project("coven", now).unwrap().items, next.items);
+                next.revision = 3;
+                next.items[0]
+                    .terminal_target
+                    .as_mut()
+                    .unwrap()
+                    .runtime_generation = "x".repeat(129);
+                assert!(state.replace(&next, now).is_err());
+                assert_eq!(state.owners["coven"].revision, 2);
+            }
+        }
+        let mut rows = (0..128)
+            .map(|n| IntegrationViewItem {
+                id: format!("{n:0128}"),
+                label: "l".repeat(160),
+                detail: "d".repeat(480),
+                information: None,
+                presentation: None,
+                terminal_target: None,
+            })
+            .collect::<Vec<_>>();
+        validate_frame(&rows).unwrap(); // Exactly 96 KiB before targets.
+        rows[0].terminal_target = Some(crate::api::schema::TerminalReference {
+            terminal_id: "t".into(),
+            runtime_generation: "g".into(),
+        });
+        assert_eq!(validate_frame(&rows), Err("integration_view_invalid_frame"));
+    }
 
     #[test]
     fn v2_lease_profile_is_strict_atomic_and_bounded() {
@@ -352,7 +677,7 @@ mod tests {
         assert_eq!(state.descriptor(now).version, 1);
         assert_eq!(
             state.descriptor(now).supported_versions,
-            Some(vec![1, 2, 3])
+            Some(vec![1, 2, 3, 4])
         );
         for owner in [&old, &new] {
             state.replace(&frame(owner, 1), now).unwrap();
@@ -386,6 +711,7 @@ mod tests {
         new_frame.revision = 3;
         new_frame.items = (0..128)
             .map(|id| IntegrationViewItem {
+                terminal_target: None,
                 information: None,
                 id: format!("{id:0128}"),
                 label: "l".repeat(160),
@@ -440,6 +766,7 @@ mod tests {
             epoch: owner.epoch.clone(),
             revision,
             items: vec![IntegrationViewItem {
+                terminal_target: None,
                 information: None,
                 id: "same".into(),
                 label: owner.source.clone(),
@@ -587,7 +914,7 @@ mod tests {
             state.open(
                 &ViewOpenParams {
                     source: "a".into(),
-                    version: 4
+                    version: 5
                 },
                 later
             ),
@@ -685,7 +1012,7 @@ mod tests {
             IntegrationViewsState::default().descriptor(now),
             IntegrationViewsInfo {
                 version: 1,
-                supported_versions: Some(vec![1, 2, 3]),
+                supported_versions: Some(vec![1, 2, 3, 4]),
                 sources: Vec::new()
             }
         );
@@ -701,6 +1028,7 @@ mod tests {
             let mut full = frame(&owner, 1);
             full.items = (0..128)
                 .map(|i| IntegrationViewItem {
+                    terminal_target: None,
                     information: None,
                     id: format!("{i:0128}"),
                     label: "l".repeat(160),

@@ -539,6 +539,7 @@ mod integration_views_sidebar {
                         .into_iter()
                         .enumerate()
                         .map(|(n, label)| IntegrationViewItem {
+                            terminal_target: None,
                             information: None,
                             id: format!("session-hash-{n}"),
                             label: label.into(),
@@ -604,6 +605,7 @@ mod integration_views_sidebar {
                     .into_iter()
                     .enumerate()
                     .map(|(n, status)| IntegrationViewItem {
+                        terminal_target: None,
                         information: None,
                         id: n.to_string(),
                         label: "idle ended".into(),
@@ -695,6 +697,7 @@ mod integration_views_sidebar {
                     revision,
                     items: (0..count)
                         .map(|i| IntegrationViewItem {
+                            terminal_target: None,
                             information: None,
                             id: format!("opaque-{i}"),
                             label: format!("{} label {i}", owner.source),
@@ -1156,6 +1159,7 @@ mod integration_views_sidebar {
                     epoch: owner.epoch.clone(),
                     revision: 1,
                     items: vec![IntegrationViewItem {
+                        terminal_target: None,
                         information: None,
                         id: "opaque".into(),
                         label: "label\u{202e}".into(),

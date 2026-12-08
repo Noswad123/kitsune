@@ -3,6 +3,7 @@ use crate::api::schema::IntegrationViewInformation;
 
 fn item() -> IntegrationViewItem {
     IntegrationViewItem {
+        terminal_target: None,
         id: "item".into(),
         label: "Owner name".into(),
         detail: "diagnostic fallback".into(),

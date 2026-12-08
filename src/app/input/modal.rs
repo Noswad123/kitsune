@@ -444,6 +444,7 @@ pub(super) fn open_rename_workspace(
     terminal_runtimes: &crate::terminal::TerminalRuntimeRegistry,
     ws_idx: usize,
 ) {
+    state.integration_inspector.rename = None;
     state.pending_workspace_create_cwd = None;
     state.selected = ws_idx;
     state.rename_pane_target = None;
@@ -454,6 +455,7 @@ pub(super) fn open_rename_workspace(
 }
 
 pub(crate) fn open_new_workspace_dialog(state: &mut AppState, cwd: std::path::PathBuf) {
+    state.integration_inspector.rename = None;
     let suggested_name = crate::workspace::derive_label_from_cwd(&cwd);
     state.creating_new_tab = false;
     state.requested_new_tab_name = None;
@@ -465,6 +467,7 @@ pub(crate) fn open_new_workspace_dialog(state: &mut AppState, cwd: std::path::Pa
 }
 
 pub(super) fn open_rename_active_tab(state: &mut AppState, replace_on_type: bool) {
+    state.integration_inspector.rename = None;
     state.creating_new_tab = false;
     state.requested_new_tab_name = None;
     state.pending_workspace_create_cwd = None;
@@ -479,6 +482,7 @@ pub(super) fn open_rename_active_tab(state: &mut AppState, replace_on_type: bool
 }
 
 pub(super) fn open_rename_pane(state: &mut AppState, pane_id: crate::layout::PaneId) {
+    state.integration_inspector.rename = None;
     let Some(ws) = state.active.and_then(|i| state.workspaces.get(i)) else {
         return;
     };
@@ -511,6 +515,7 @@ fn next_new_tab_default_name(state: &AppState) -> String {
 }
 
 pub(super) fn open_new_tab_dialog(state: &mut AppState) {
+    state.integration_inspector.rename = None;
     state.creating_new_tab = true;
     state.requested_new_tab_name = None;
     state.pending_workspace_create_cwd = None;
@@ -521,6 +526,7 @@ pub(super) fn open_new_tab_dialog(state: &mut AppState) {
 }
 
 pub(super) fn leave_modal(state: &mut AppState) {
+    state.integration_inspector.rename = None;
     if state.active.is_some() {
         state.mode = Mode::Terminal;
     } else {
@@ -1152,6 +1158,11 @@ impl App {
                 }
             }
             Mode::RenamePane => {
+                if self.save_integration_rename(new_name.clone()) {
+                    cancel_rename_modal(&mut self.state);
+                    self.state.mode = Mode::IntegrationInspector;
+                    return;
+                }
                 if let (Some(ws_idx), Some(pane_id)) =
                     (self.state.active, self.state.rename_pane_target)
                 {
@@ -1159,6 +1170,7 @@ impl App {
                         self.runtime_pane_rename(
                             "tui.pane.rename",
                             crate::api::schema::PaneRenameParams {
+                                expected_terminal: None,
                                 pane_id,
                                 label: Some(new_name),
                             },
@@ -1351,6 +1363,7 @@ impl App {
                     self.runtime_pane_rename(
                         "tui.pane.clear_name",
                         crate::api::schema::PaneRenameParams {
+                            expected_terminal: None,
                             pane_id,
                             label: None,
                         },
@@ -1436,6 +1449,8 @@ impl App {
 }
 
 fn cancel_rename_modal(state: &mut AppState) {
+    let inspector = state.integration_rename_modal_active();
+    state.integration_inspector.rename = None;
     state.creating_new_tab = false;
     state.requested_new_tab_name = None;
     state.pending_workspace_create_cwd = None;
@@ -1443,6 +1458,9 @@ fn cancel_rename_modal(state: &mut AppState) {
     state.name_input.clear();
     state.name_input_replace_on_type = false;
     leave_modal(state);
+    if inspector {
+        state.mode = Mode::IntegrationInspector;
+    }
 }
 
 impl AppState {
