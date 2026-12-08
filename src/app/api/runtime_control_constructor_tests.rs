@@ -208,7 +208,11 @@ async fn runtime_handoff_constructor_imports_empty_manifest_with_fresh_captured_
         let runtime = describe(&mut source);
         source.state.sidebar_width = config.ui.sidebar_width + 1;
         let manifest =
-            crate::server::handoff::manifest_for(capture(&source), Vec::new(), None, None);
+            crate::server::handoff::manifest_for(capture(&source), Vec::new(), None, None).unwrap();
+        assert_eq!(
+            manifest.routing,
+            Some(crate::server::handoff_routing::HandoffRouting::capture().unwrap())
+        );
         let payload = serde_json::to_vec(&manifest).unwrap();
         assert_payload_omits_identity(&payload, &runtime);
         let manifest: crate::server::handoff::HandoffManifest =

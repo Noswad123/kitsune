@@ -21,6 +21,10 @@ const SOCKET_PERMISSION_MODE: u32 = 0o600;
 /// 3. Otherwise, honor `KITSUNE_CLIENT_SOCKET_PATH` (legacy/testing fallback).
 /// 4. Otherwise, use the active session data directory.
 pub fn client_socket_path() -> PathBuf {
+    #[cfg(unix)]
+    if let Some(routing) = crate::server::handoff_routing::imported() {
+        return routing.client_socket_path.clone();
+    }
     if crate::session::explicit_session_requested() {
         return crate::session::client_socket_path_for(crate::session::active_name().as_deref());
     }

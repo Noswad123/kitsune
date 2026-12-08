@@ -77,10 +77,49 @@ pub fn start_server_with_capabilities(
     event_hub: EventHub,
     capabilities: Option<ServerCapabilities>,
 ) -> std::io::Result<ServerHandle> {
-    let path = socket_path();
-    prepare_socket_path(&path)?;
+    start_server_with_bind_policy(api_tx, event_hub, capabilities, false)
+}
 
-    let listener = bind_local_listener(&path)?;
+#[cfg(unix)]
+pub(crate) fn start_server_for_handoff(
+    api_tx: ApiRequestSender,
+    event_hub: EventHub,
+) -> io::Result<ServerHandle> {
+    start_server_with_bind_policy(
+        api_tx,
+        event_hub,
+        Some(ServerCapabilities {
+            live_handoff: crate::platform::capabilities().live_handoff,
+            detached_server_daemon: crate::platform::current_process_is_detached_server_daemon(),
+            embedded_app: true,
+        }),
+        true,
+    )
+}
+
+fn start_server_with_bind_policy(
+    api_tx: ApiRequestSender,
+    event_hub: EventHub,
+    capabilities: Option<ServerCapabilities>,
+    vacant_only: bool,
+) -> io::Result<ServerHandle> {
+    let path = socket_path();
+    let listener = if vacant_only {
+        #[cfg(unix)]
+        {
+            crate::ipc::bind_handoff_listener(&path)?
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "exclusive handoff bind requires Unix",
+            ));
+        }
+    } else {
+        prepare_socket_path(&path)?;
+        bind_local_listener(&path)?
+    };
     restrict_socket_permissions(&path)?;
     let identity = socket_file_identity(&path)?;
     info!(path = %path.display(), "api server listening");

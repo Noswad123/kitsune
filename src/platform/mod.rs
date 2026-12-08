@@ -4,6 +4,52 @@
 //! modules don't scatter `#[cfg]` branches through product logic.
 
 mod foreground;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn receive_handoff_message(
+    _socket: std::os::fd::RawFd,
+    _message: &mut libc::msghdr,
+) -> std::io::Result<usize> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "safe handoff FD receipt is unsupported on this platform",
+    ))
+}
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn protect_handoff_fd(_fd: &std::os::fd::OwnedFd) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "safe handoff FD receipt is unsupported on this platform",
+    ))
+}
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn connect_handoff_socket(
+    _path: &std::path::Path,
+) -> std::io::Result<std::os::unix::net::UnixStream> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "authenticated live handoff is unsupported on this platform",
+    ))
+}
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn handoff_source_pid(
+    _path: &std::path::Path,
+    _stream: &std::os::unix::net::UnixStream,
+) -> std::io::Result<u32> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "authenticated live handoff is unsupported on this platform",
+    ))
+}
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn validate_handoff_endpoint(
+    _path: &std::path::Path,
+    _source_pid: u32,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "authenticated live handoff is unsupported on this platform",
+    ))
+}
 pub use foreground::{ForegroundJob, ForegroundProcess};
 
 #[cfg(any(target_os = "macos", test))]

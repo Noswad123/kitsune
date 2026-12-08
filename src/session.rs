@@ -100,6 +100,11 @@ pub fn configure_from_args(args: &[String]) -> Result<Vec<String>, String> {
 }
 
 pub fn active_name() -> Option<String> {
+    #[cfg(unix)]
+    if let Some(routing) = crate::server::handoff_routing::imported() {
+        return (routing.normalized_session_name != DEFAULT_SESSION_NAME)
+            .then(|| routing.normalized_session_name.clone());
+    }
     std::env::var(SESSION_ENV_VAR)
         .ok()
         .filter(|name| name != DEFAULT_SESSION_NAME)
@@ -164,6 +169,10 @@ pub(crate) fn clear_explicit_session_for_test() {
 }
 
 pub fn data_dir() -> PathBuf {
+    #[cfg(unix)]
+    if let Some(routing) = crate::server::handoff_routing::imported() {
+        return routing.data_dir.clone();
+    }
     data_dir_for(active_name().as_deref())
 }
 
@@ -180,6 +189,10 @@ pub fn api_socket_path_for(name: Option<&str>) -> PathBuf {
 }
 
 pub fn active_api_socket_path() -> PathBuf {
+    #[cfg(unix)]
+    if let Some(routing) = crate::server::handoff_routing::imported() {
+        return routing.api_socket_path.clone();
+    }
     if explicit_session_requested() {
         return api_socket_path_for(active_name().as_deref());
     }

@@ -304,6 +304,10 @@ pub(super) fn resolve_config_relative_path(path: &Path) -> PathBuf {
 }
 
 pub fn config_path() -> PathBuf {
+    #[cfg(unix)]
+    if let Some(routing) = crate::server::handoff_routing::imported() {
+        return routing.config_path.clone();
+    }
     if let Ok(path) = std::env::var(CONFIG_PATH_ENV_VAR) {
         return PathBuf::from(path);
     }

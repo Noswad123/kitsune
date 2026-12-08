@@ -6,6 +6,8 @@ pub(crate) mod clients;
 pub(crate) mod clipboard_image;
 #[cfg(unix)]
 pub(crate) mod handoff;
+#[cfg(unix)]
+pub(crate) mod handoff_routing;
 pub mod headless;
 pub(crate) mod integration_runtime;
 pub(crate) mod keybindings;

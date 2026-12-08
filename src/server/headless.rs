@@ -456,15 +456,38 @@ impl HeadlessServer {
     /// 2. Binds the client socket listener
     /// 3. Returns the server ready to run
     pub fn new(
-        mut app: app::App,
+        app: app::App,
         config_diagnostics: &[String],
         api_tx: Option<api::ApiRequestSender>,
         api_server: Option<api::ServerHandle>,
     ) -> io::Result<Self> {
-        let client_path = client_socket_path();
-        prepare_socket_path(&client_path)?;
+        Self::new_with_bind_policy(app, config_diagnostics, api_tx, api_server, false)
+    }
 
-        let listener = bind_local_listener(&client_path)?;
+    fn new_with_bind_policy(
+        mut app: app::App,
+        config_diagnostics: &[String],
+        api_tx: Option<api::ApiRequestSender>,
+        api_server: Option<api::ServerHandle>,
+        vacant_only: bool,
+    ) -> io::Result<Self> {
+        let client_path = client_socket_path();
+        let listener = if vacant_only {
+            #[cfg(unix)]
+            {
+                crate::ipc::bind_handoff_listener(&client_path)?
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "exclusive handoff bind requires Unix",
+                ));
+            }
+        } else {
+            prepare_socket_path(&client_path)?;
+            bind_local_listener(&client_path)?
+        };
         restrict_socket_permissions(&client_path)?;
         let client_socket_identity = socket_file_identity(&client_path)?;
         info!(path = %client_path.display(), "client protocol socket listening");
@@ -1216,12 +1239,18 @@ impl HeadlessServer {
             .iter()
             .map(|(_, runtime)| runtime.clone())
             .collect();
-        let manifest = crate::server::handoff::manifest_for(
+        let manifest = match crate::server::handoff::manifest_for(
             snapshot,
             panes,
             params.expected_protocol,
             params.expected_version,
-        );
+        ) {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
+                return Err(err);
+            }
+        };
         let mut import_child = match crate::server::handoff::spawn_handoff_import(
             import_exe.as_deref(),
             &socket_path,
@@ -1373,11 +1402,10 @@ impl HeadlessServer {
             .api_tx
             .clone()
             .ok_or_else(|| io::Error::other("cannot restore api socket without api sender"))?;
-        let api_server = api::start_server(api_tx, self.app.event_hub.clone())?;
+        let api_server = api::start_server_for_handoff(api_tx, self.app.event_hub.clone())?;
 
         let client_path = client_socket_path();
-        prepare_socket_path(&client_path)?;
-        let listener = bind_local_listener(&client_path)?;
+        let listener = crate::ipc::bind_handoff_listener(&client_path)?;
         restrict_socket_permissions(&client_path)?;
         let client_socket_identity = socket_file_identity(&client_path)?;
         listener.set_nonblocking(ListenerNonblockingMode::Accept)?;
@@ -4210,7 +4238,6 @@ fn is_keybinding_config_diagnostic(diagnostic: &str) -> bool {
 
 /// Run the headless server. This is the entry point called from main.rs.
 pub fn run_server() -> io::Result<()> {
-    init_logging();
     crate::platform::raise_server_nofile_limit();
 
     let args: Vec<String> = std::env::args().collect();
@@ -4225,6 +4252,7 @@ pub fn run_server() -> io::Result<()> {
         return run_handoff_import_server(&socket_path, token);
     }
 
+    init_logging();
     let loaded_config = config::Config::load();
     config::freeze_integration_runtime(&loaded_config.config);
     let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -4330,9 +4358,10 @@ fn take_startup_cwd() -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> {
+    let mut received = crate::server::handoff::receive(socket_path, token)?;
+    init_logging();
     let loaded_config = config::Config::load();
     config::freeze_integration_runtime(&loaded_config.config);
-    let mut received = crate::server::handoff::receive(socket_path, token)?;
     crate::server::handoff::log_import_result(received.manifest.panes.len());
 
     let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -4375,12 +4404,13 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         }
         wait_for_old_public_sockets_to_close(Duration::from_secs(5))?;
 
-        let api_server = api::start_server(api_tx.clone(), event_hub.clone())?;
-        let mut server = HeadlessServer::new(
+        let api_server = api::start_server_for_handoff(api_tx.clone(), event_hub.clone())?;
+        let mut server = HeadlessServer::new_with_bind_policy(
             app,
             &loaded_config.diagnostics,
             Some(api_tx.clone()),
             Some(api_server),
+            true,
         )?;
         crate::server::handoff::report_ready(&mut received.stream)?;
         crate::server::handoff::wait_committed(&mut received.stream)?;

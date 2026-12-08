@@ -23,6 +23,14 @@ Kitsune has its own runtime identity and generic terminal runtime.
 
 Some deeper internal module/type names can remain Herdr-named while the fork is young. This keeps upstream changes easier to inspect and avoids large rename-only diffs until the user-facing product identity is stable.
 
+## Live development handoff
+
+See the [handoff guide](../../HANDOFF.md) for `just handoff`, explicit source API
+socket selection, retained executable receipts and manual reattachment. A real
+handoff requires operator approval and replaces the selected session's server;
+it does not merge into an existing dev session. `--dry-run` prints only a plan,
+not a reachability or compatibility result.
+
 ## Session recall
 
 Kitsune exposes session recall through the normal keybinding/action system.

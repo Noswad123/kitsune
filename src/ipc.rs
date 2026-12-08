@@ -101,6 +101,16 @@ pub(crate) fn prepare_socket_path(
     Ok(())
 }
 
+/// Handoff never reclaims a pathname, even if its new owner is not listening.
+/// The kernel bind is the vacancy check; there is no check/unlink race.
+#[cfg(unix)]
+pub(crate) fn bind_handoff_listener(path: &Path) -> io::Result<LocalListener> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    bind_local_listener(path)
+}
+
 fn stale_socket_connect_error(kind: io::ErrorKind) -> bool {
     matches!(
         kind,

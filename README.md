@@ -350,6 +350,11 @@ truncated and build/signing failures leave the previous install intact. Installi
 does not restart an existing server. `just run` clears inherited Kitsune socket
 overrides and `KITSUNE_ENV`.
 
+For an explicitly approved same-session server upgrade without intentionally
+restarting pane processes, see [live development handoff](HANDOFF.md).
+Clients disconnect and must reconnect manually using the printed retained-binary
+command; this does not merge the source into an existing dev session.
+
 ## Kitty graphics
 
 Kitty graphics work by default when using a compatible outer terminal. Restart

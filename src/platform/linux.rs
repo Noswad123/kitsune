@@ -13,6 +13,180 @@ use super::{
 
 const WSL_MARKER_ENV_VARS: &[&str] = &["WSL_DISTRO_NAME", "WSL_INTEROP"];
 
+pub(crate) fn receive_handoff_message(
+    socket: RawFd,
+    message: &mut libc::msghdr,
+) -> std::io::Result<usize> {
+    // Install received rights with CLOEXEC atomically, including on truncation.
+    let read = unsafe { libc::recvmsg(socket, message, libc::MSG_CMSG_CLOEXEC) };
+    if read < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(read as usize)
+    }
+}
+
+pub(crate) fn protect_handoff_fd(fd: &std::os::fd::OwnedFd) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if flags & libc::FD_CLOEXEC == 0 {
+        return Err(std::io::Error::other(
+            "handoff descriptor was not received with CLOEXEC",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn handoff_source_pid(
+    path: &std::path::Path,
+    stream: &std::os::unix::net::UnixStream,
+) -> std::io::Result<u32> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    let metadata = std::fs::symlink_metadata(path)?;
+    let parent = std::fs::metadata(
+        path.parent()
+            .ok_or_else(|| std::io::Error::other("handoff socket has no parent"))?,
+    )?;
+    let uid = unsafe { libc::geteuid() };
+    if !metadata.file_type().is_socket()
+        || metadata.uid() != uid
+        || metadata.permissions().mode() & 0o077 != 0
+        || !parent.is_dir()
+        || parent.uid() != uid
+        || parent.permissions().mode() & 0o022 != 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "handoff private socket or parent has unsafe ownership/permissions",
+        ));
+    }
+    handoff_peer_pid(stream)
+}
+
+fn handoff_peer_pid(stream: &std::os::unix::net::UnixStream) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    let uid = unsafe { libc::geteuid() };
+    let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of_val(&peer) as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut peer as *mut libc::ucred).cast(),
+            &mut size,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if peer.uid != uid || peer.pid <= 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "handoff source peer is not the current user",
+        ));
+    }
+    Ok(peer.pid as u32)
+}
+
+pub(crate) fn validate_handoff_endpoint(
+    path: &std::path::Path,
+    source_pid: u32,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "handoff endpoint is not a source-owned socket",
+        ));
+    }
+    let stream = connect_handoff_socket(path)?;
+    if handoff_peer_pid(&stream)? != source_pid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "handoff endpoint belongs to a different live process",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn connect_handoff_socket(
+    path: &std::path::Path,
+) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    };
+    let bytes = path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return Err(std::io::Error::other("invalid handoff endpoint path"));
+    }
+    addr.sun_family = libc::AF_UNIX as _;
+    for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
+        *dst = *src as _;
+    }
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let connected = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast(),
+            std::mem::size_of_val(&addr) as _,
+        )
+    };
+    if connected != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(error);
+        }
+        let mut poll = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut poll, 1, 250) } <= 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "handoff endpoint identity check timed out",
+            ));
+        }
+        let mut error: libc::c_int = 0;
+        let mut size = std::mem::size_of_val(&error) as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&mut error as *mut libc::c_int).cast(),
+                &mut size,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        if error != 0 {
+            return Err(std::io::Error::from_raw_os_error(error));
+        }
+    }
+    let stream = std::os::unix::net::UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
 pub(crate) fn nonblocking_child_streams(
     stdin: &std::process::ChildStdin,
     stdout: &std::process::ChildStdout,

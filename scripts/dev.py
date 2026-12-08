@@ -75,7 +75,9 @@ def compatible_zig(candidate):
         return False
 
 
-def build():
+def build(profile="debug", locked=True):
+    if profile not in ("debug", "release"):
+        raise ValueError(f"unsupported build profile: {profile}")
     env = os.environ.copy()
     if "ZIG" in env:
         zig = shutil.which(env["ZIG"]) if env["ZIG"] else None
@@ -102,8 +104,13 @@ def build():
     # build.rs runs Zig from the vendor directory, not this invocation's cwd.
     env["ZIG"] = os.path.abspath(zig)
     executable = None
+    command = ["cargo", "build", "--bin", "kitsune", "--message-format=json-render-diagnostics"]
+    if locked:
+        command.append("--locked")
+    if profile == "release":
+        command.append("--release")
     with child(
-        ["cargo", "build", "--bin", "kitsune", "--message-format=json-render-diagnostics"],
+        command,
         cwd=ROOT,
         env=env,
         stdout=subprocess.PIPE,

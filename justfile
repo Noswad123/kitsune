@@ -32,7 +32,11 @@ test-bin:
 handoff:
     @set -eu; \
     if [ -n "${BIN:-}" ]; then \
-        set -- --bin "$BIN"; \
+        if [ "$BIN" = kitsune ]; then \
+            set -- --bin "$BIN"; \
+        else \
+            set -- --no-build --bin "$BIN"; \
+        fi; \
     else \
         set --; \
     fi; \
@@ -66,7 +70,7 @@ ci filter='all()': lint
 
 # Run maintenance script tests
 maintenance-test:
-    python3 -m unittest scripts.test_agent_detection_manifest_check scripts.test_changelog scripts.test_vendor_libghostty_vt scripts.test_vendor_portable_pty scripts.test_dev
+    python3 -m unittest scripts.test_agent_detection_manifest_check scripts.test_changelog scripts.test_vendor_libghostty_vt scripts.test_vendor_portable_pty scripts.test_dev scripts.test_handoff_dev
 
 # Check formatting, lint, and tests for the host Linux/macOS platform without provisioning targets
 check: ci
