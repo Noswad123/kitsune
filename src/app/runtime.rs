@@ -30,9 +30,25 @@ impl App {
     pub(crate) fn shutdown_detached_terminal_runtimes(&mut self) {
         let terminal_ids = std::mem::take(&mut self.state.terminal_runtime_shutdowns);
         for terminal_id in terminal_ids {
-            if let Some(runtime) = self.terminal_runtimes.remove(&terminal_id) {
-                runtime.shutdown();
+            self.shutdown_terminal_runtime(&terminal_id);
+        }
+    }
+
+    pub(crate) fn shutdown_terminal_runtime(&mut self, terminal_id: &crate::terminal::TerminalId) {
+        // Destruction cancels held keys for every source. Suppress late repeats
+        // so they cannot fall through to a newly focused terminal. Keep FIFO
+        // obligations: cancellation does not prove previously accepted delivery.
+        let suppressed = &mut self.suppressed_repeat_keys;
+        self.pressed_terminal_keys.retain(|id, pressed| {
+            if &pressed.target.terminal_id == terminal_id {
+                suppressed.insert(*id);
+                false
+            } else {
+                true
             }
+        });
+        if let Some(runtime) = self.terminal_runtimes.remove(terminal_id) {
+            runtime.shutdown();
         }
     }
 

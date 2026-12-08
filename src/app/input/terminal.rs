@@ -760,6 +760,195 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn terminal_shutdown_does_not_block_legacy_enter_in_another_pane_or_dialog() {
+        for shutdown_path in ["detached", "popup", "worktree", "already_absent"] {
+            let (mut app, mut old_input, target) = ownership_app(8);
+            let pane = app.state.workspaces[0].tabs[0].root_pane;
+            let runtime = app.state.workspaces[0].test_runtimes.remove(&pane).unwrap();
+            runtime.test_process_pty_bytes(b"\x1b[<u");
+            app.terminal_runtimes
+                .insert(target.terminal_id.clone(), runtime);
+            let mut framer = crate::raw_input::RawInputFramer::default();
+            for source in [42, 43] {
+                app.route_client_envelopes_from(source, framer.push_preserving(b"\r"), false);
+                assert_eq!(old_input.try_recv().unwrap(), Bytes::from_static(b"\r"));
+                assert!(app
+                    .pressed_terminal_keys
+                    .contains_key(&(source, KeyCode::Enter)));
+            }
+
+            let mut other = Workspace::test_new("other");
+            let other_pane = other.tabs[0].root_pane;
+            let other_target = TerminalInputTarget {
+                terminal_id: other.terminal_id(other_pane).unwrap().clone(),
+            };
+            let (runtime, mut input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+            other.insert_test_runtime(other_pane, runtime);
+            app.state.workspaces.push(other);
+            app.state.active = Some(1);
+            route_owned_key(&mut app, 44, KeyEventKind::Press);
+            assert_eq!(input.try_recv().unwrap(), Bytes::from_static(b"a"));
+
+            match shutdown_path {
+                "popup" => {
+                    app.state.popup_pane = Some(crate::app::state::PopupPaneState {
+                        pane_id: pane,
+                        terminal_id: target.terminal_id.clone(),
+                        width: None,
+                        height: None,
+                    });
+                    assert!(app.close_popup_pane());
+                }
+                "worktree" => app.shutdown_workspace_terminal_runtimes_for_worktree_remove(0),
+                _ => {
+                    if shutdown_path == "already_absent" {
+                        app.terminal_runtimes.remove(&target.terminal_id);
+                    }
+                    app.state
+                        .terminal_runtime_shutdowns
+                        .push(target.terminal_id.clone());
+                    app.shutdown_detached_terminal_runtimes();
+                }
+            }
+            assert!(app.terminal_runtimes.get(&target.terminal_id).is_none());
+
+            // Neither late repeats nor keyups may be retargeted to the surviving pane.
+            for (source, kind) in [(42, KeyEventKind::Repeat), (43, KeyEventKind::Release)] {
+                app.route_client_events_from(
+                    source,
+                    vec![crate::raw_input::RawInputEvent::Key(
+                        TerminalKey::new(KeyCode::Enter, KeyModifiers::NONE).with_kind(kind),
+                    )],
+                    false,
+                );
+                assert!(input.try_recv().is_err());
+            }
+            app.route_client_envelopes_from(42, framer.push_preserving(b"\r"), false);
+            assert_eq!(
+                input.try_recv().expect(shutdown_path),
+                Bytes::from_static(b"\r"),
+                "a destroyed owner must not block a fresh Enter"
+            );
+            assert_eq!(
+                app.pressed_terminal_keys[&(42, KeyCode::Enter)].target,
+                other_target
+            );
+            assert_eq!(
+                app.pressed_terminal_keys[&(44, KeyCode::Char('a'))].target,
+                other_target
+            );
+
+            app.state.selected = 1;
+            app.state.mode = Mode::RenameWorkspace;
+            app.state.name_input = "renamed".into();
+            app.route_client_envelopes_from(43, framer.push_preserving(b"\r"), false);
+            assert_eq!(
+                app.state.workspaces[1].custom_name.as_deref(),
+                Some("renamed")
+            );
+            assert!(!app
+                .pressed_terminal_keys
+                .contains_key(&(43, KeyCode::Enter)));
+            assert!(
+                input.try_recv().is_err(),
+                "dialog Enter must remain private"
+            );
+
+            // Cancelling held keys is not evidence that the old PTY drained its FIFO.
+            assert!(app.terminal_input_obligations[&43]
+                .touched
+                .contains(&target.terminal_id));
+            let now = std::time::Instant::now();
+            let mut release = app.begin_checked_input_release_with(
+                43,
+                now + std::time::Duration::from_secs(2),
+                |_, _, _| panic!("destroyed terminal must not fabricate a delivery receipt"),
+            );
+            assert_eq!(release.poll(now), Some(false));
+        }
+    }
+
+    #[tokio::test]
+    async fn standalone_terminal_shutdown_suppresses_repeat_but_accepts_fresh_enter() {
+        let mut app = app_for_mouse_test();
+        let workspace = Workspace::test_new("old");
+        let terminal_id = workspace
+            .terminal_id(workspace.tabs[0].root_pane)
+            .unwrap()
+            .clone();
+        let (runtime, mut old_input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        app.state.mode = Mode::Terminal;
+        let enter = TerminalKey::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.handle_raw_input_event(crate::raw_input::RawInputEvent::Key(enter))
+            .await;
+        assert_eq!(old_input.try_recv().unwrap(), Bytes::from_static(b"\r"));
+
+        let other = Workspace::test_new("other");
+        let other_terminal = other.terminal_id(other.tabs[0].root_pane).unwrap().clone();
+        let (runtime, mut input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.terminal_runtimes
+            .insert(other_terminal.clone(), runtime);
+        app.state.workspaces.push(other);
+        app.state.active = Some(1);
+        app.state.terminal_runtime_shutdowns.push(terminal_id);
+        app.shutdown_detached_terminal_runtimes();
+
+        app.handle_raw_input_event(crate::raw_input::RawInputEvent::Key(
+            enter.with_kind(KeyEventKind::Repeat),
+        ))
+        .await;
+        assert!(input.try_recv().is_err());
+        app.handle_raw_input_event(crate::raw_input::RawInputEvent::Key(enter))
+            .await;
+        assert_eq!(input.try_recv().unwrap(), Bytes::from_static(b"\r"));
+        assert_eq!(
+            app.pressed_terminal_keys[&(crate::app::LOCAL_INPUT_SOURCE, KeyCode::Enter)]
+                .target
+                .terminal_id,
+            other_terminal
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_previous_owner_still_blocks_new_press_until_release_is_accepted() {
+        let (mut app, mut old_input, target) = ownership_app(1);
+        route_owned_key(&mut app, 42, KeyEventKind::Press);
+        let mut other = Workspace::test_new("other");
+        let pane = other.tabs[0].root_pane;
+        let (runtime, mut input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        other.insert_test_runtime(pane, runtime);
+        app.state.workspaces.push(other);
+        app.state.active = Some(1);
+
+        route_owned_key(&mut app, 42, KeyEventKind::Press);
+        assert_eq!(
+            app.pressed_terminal_keys[&(42, KeyCode::Char('a'))].target,
+            target
+        );
+        assert!(input.try_recv().is_err());
+        assert_eq!(
+            old_input.try_recv().unwrap(),
+            Bytes::from_static(b"\x1b[97;1:1u")
+        );
+
+        route_owned_key(&mut app, 42, KeyEventKind::Press);
+        assert_eq!(
+            old_input.try_recv().unwrap(),
+            Bytes::from_static(b"\x1b[97;1:3u")
+        );
+        assert_eq!(input.try_recv().unwrap(), Bytes::from_static(b"a"));
+        assert_ne!(
+            app.pressed_terminal_keys[&(42, KeyCode::Char('a'))].target,
+            target
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn full_repeat_and_keyup_preserve_press_until_checked_release_fails_explicitly() {
         let (mut app, mut input, target) = ownership_app(1);
         let source = 42;
@@ -1327,6 +1516,106 @@ mod tests {
     fn shutdown_test_runtimes(app: &mut App) {
         for (_, runtime) in app.terminal_runtimes.drain() {
             runtime.shutdown();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prefix_new_tab_accepts_enter_in_name_dialog_and_new_shell() {
+        struct Fixture {
+            app: App,
+            output: std::path::PathBuf,
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                shutdown_test_runtimes(&mut self.app);
+                if self.output.exists() {
+                    std::fs::remove_file(&self.output).expect("remove owned Enter probe");
+                }
+            }
+        }
+
+        for lifecycle in ["live", "pane_exit", "popup_exit"] {
+            for protocol in [b"\x1b[<u".as_slice(), b"\x1b[=3u", b"\x1b[=15u"] {
+                for enter in [b"\r".as_slice(), b"\x1b[13u", b"\x1b[13;1:1u"] {
+                    let (mut app, mut old_input, mut target) = ownership_app(16);
+                    // Keep the surviving channel alive while input is owned by the
+                    // terminal that exits. Exercise the real PaneDied event paths.
+                    let _surviving_input;
+                    let dead_pane = match lifecycle {
+                        "pane_exit" => {
+                            let pane = app.state.workspaces[0].tabs[0].root_pane;
+                            let runtime =
+                                app.state.workspaces[0].test_runtimes.remove(&pane).unwrap();
+                            app.terminal_runtimes
+                                .insert(target.terminal_id.clone(), runtime);
+                            let tab = app.state.workspaces[0].test_add_tab(Some("survivor"));
+                            let survivor = app.state.workspaces[0].tabs[tab].root_pane;
+                            let (runtime, input) =
+                                crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+                            app.state.workspaces[0].insert_test_runtime(survivor, runtime);
+                            app.state.ensure_test_terminals();
+                            _surviving_input = Some(input);
+                            Some(pane)
+                        }
+                        "popup_exit" => {
+                            let (runtime, input) =
+                                crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+                            let (pane, terminal_id) = app.install_test_popup_runtime(runtime);
+                            target = TerminalInputTarget { terminal_id };
+                            _surviving_input = Some(old_input);
+                            old_input = input;
+                            Some(pane)
+                        }
+                        _ => {
+                            _surviving_input = None;
+                            None
+                        }
+                    };
+                    let mut fixture = Fixture {
+                        app,
+                        output: unique_temp_path("prefix-new-tab-enter"),
+                    };
+                    let app = &mut fixture.app;
+                    app.state.default_shell = "/bin/sh".into();
+                    app.state.prefix_code = KeyCode::Char(' ');
+                    app.state.prefix_mods = KeyModifiers::CONTROL;
+                    app.terminal_input_runtime(&target)
+                        .unwrap()
+                        .test_process_pty_bytes(protocol);
+                    let mut framer = crate::raw_input::RawInputFramer::default();
+                    let source = 42;
+                    app.route_client_envelopes_from(source, framer.push_preserving(enter), false);
+                    assert!(!old_input.try_recv().unwrap().is_empty());
+                    if let Some(pane_id) = dead_pane {
+                        app.handle_internal_event(AppEvent::PaneDied { pane_id });
+                    }
+
+                    app.route_client_envelopes_from(source, framer.push_preserving(b"\0c"), false);
+                    assert_eq!(app.state.mode, Mode::RenameTab);
+                    assert_eq!(app.state.workspaces[0].tabs.len(), 1);
+                    app.route_client_envelopes_from(source, framer.push_preserving(enter), false);
+                    assert_eq!(
+                        app.state.workspaces[0].tabs.len(),
+                        2,
+                        "{lifecycle}: Enter must submit the dialog"
+                    );
+                    assert_eq!(app.state.workspaces[0].active_tab, 1);
+                    assert_eq!(app.state.mode, Mode::Terminal);
+                    assert!(!app
+                        .pressed_terminal_keys
+                        .contains_key(&(source, KeyCode::Enter)));
+
+                    let command = format!("printf accepted > '{}'", fixture.output.display());
+                    app.route_client_envelopes_from(
+                        source,
+                        framer.push_preserving(command.as_bytes()),
+                        false,
+                    );
+                    app.route_client_envelopes_from(source, framer.push_preserving(enter), false);
+                    assert_eq!(wait_for_file(&fixture.output), "accepted");
+                }
+            }
         }
     }
 
