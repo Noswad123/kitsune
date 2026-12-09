@@ -36,8 +36,9 @@ impl App {
 
     pub(crate) fn shutdown_terminal_runtime(&mut self, terminal_id: &crate::terminal::TerminalId) {
         // Destruction cancels held keys for every source. Suppress late repeats
-        // so they cannot fall through to a newly focused terminal. Keep FIFO
-        // obligations: cancellation does not prove previously accepted delivery.
+        // so they cannot fall through to a newly focused terminal. Explicit
+        // destruction retires only this terminal's pending source obligations,
+        // not sticky failures or in-flight receipts: cancellation is not delivery.
         let suppressed = &mut self.suppressed_repeat_keys;
         self.pressed_terminal_keys.retain(|id, pressed| {
             if &pressed.target.terminal_id == terminal_id {
@@ -47,6 +48,9 @@ impl App {
                 true
             }
         });
+        for input in self.terminal_input_obligations.values_mut() {
+            input.touched.remove(terminal_id);
+        }
         if let Some(runtime) = self.terminal_runtimes.remove(terminal_id) {
             runtime.shutdown();
         }

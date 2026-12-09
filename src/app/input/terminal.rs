@@ -726,7 +726,7 @@ mod tests {
     fn ownership_app(
         capacity: usize,
     ) -> (App, tokio::sync::mpsc::Receiver<Bytes>, TerminalInputTarget) {
-        let mut app = app_for_mouse_test();
+        let mut app = crate::app::test_support::app_from_state(crate::app::AppState::test_new());
         let mut workspace = Workspace::test_new("ownership");
         let pane = workspace.tabs[0].root_pane;
         let target = TerminalInputTarget {
@@ -854,8 +854,8 @@ mod tests {
                 "dialog Enter must remain private"
             );
 
-            // Cancelling held keys is not evidence that the old PTY drained its FIFO.
-            assert!(app.terminal_input_obligations[&43]
+            // Explicit destruction retires this ID without claiming FIFO delivery.
+            assert!(!app.terminal_input_obligations[&43]
                 .touched
                 .contains(&target.terminal_id));
             let now = std::time::Instant::now();
@@ -864,13 +864,17 @@ mod tests {
                 now + std::time::Duration::from_secs(2),
                 |_, _, _| panic!("destroyed terminal must not fabricate a delivery receipt"),
             );
-            assert_eq!(release.poll(now), Some(false));
+            assert!(release.pressed.is_empty());
+            assert!(release.touched.is_empty());
+            assert!(release.receipts.is_empty());
+            assert!(!release.failed);
+            assert_eq!(release.poll(now), Some(true));
         }
     }
 
     #[tokio::test]
     async fn standalone_terminal_shutdown_suppresses_repeat_but_accepts_fresh_enter() {
-        let mut app = app_for_mouse_test();
+        let mut app = crate::app::test_support::app_from_state(crate::app::AppState::test_new());
         let workspace = Workspace::test_new("old");
         let terminal_id = workspace
             .terminal_id(workspace.tabs[0].root_pane)
@@ -910,6 +914,190 @@ mod tests {
                 .terminal_id,
             other_terminal
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_shutdown_retires_three_of_five_targets_but_waits_for_both_survivors() {
+        let mut app = crate::app::test_support::app_from_state(crate::app::AppState::test_new());
+        let source = 42;
+        let mut targets = Vec::new();
+        let mut inputs = Vec::new();
+        for index in 0..5 {
+            let workspace = Workspace::test_new(&format!("target-{index}"));
+            let target = TerminalInputTarget {
+                terminal_id: workspace
+                    .terminal_id(workspace.tabs[0].root_pane)
+                    .unwrap()
+                    .clone(),
+            };
+            let (runtime, input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+            app.terminal_runtimes
+                .insert(target.terminal_id.clone(), runtime);
+            app.remember_terminal_input(source, &target);
+            app.state.workspaces.push(workspace);
+            targets.push(target);
+            inputs.push(input);
+        }
+        app.state.active = Some(0);
+        app.state.ensure_test_terminals();
+        app.state.assert_invariants_for_test();
+        for target in &targets[..3] {
+            app.shutdown_terminal_runtime(&target.terminal_id);
+        }
+        let surviving: std::collections::HashSet<_> = targets[3..]
+            .iter()
+            .map(|target| target.terminal_id.clone())
+            .collect();
+        assert_eq!(app.terminal_input_obligations[&source].touched, surviving);
+        let now = std::time::Instant::now();
+        let mut writers = Vec::new();
+        let mut release = app.begin_checked_input_release_with(
+            source,
+            now + std::time::Duration::from_secs(2),
+            |_, bytes, _| {
+                assert!(bytes.is_empty(), "only surviving FIFO barriers remain");
+                let (written, receipt) = std::sync::mpsc::channel();
+                writers.push(written);
+                Ok(receipt)
+            },
+        );
+        assert_eq!(release.touched, surviving);
+        assert_eq!(writers.len(), 2);
+        assert!(!release.failed);
+        assert_eq!(release.poll(now), None);
+        writers[0].send(Ok(())).unwrap();
+        assert_eq!(release.poll(now), None);
+        writers[1].send(Ok(())).unwrap();
+        assert_eq!(release.poll(now), Some(true));
+        app.state.assert_invariants_for_test();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_shutdown_retires_destroyed_id_for_every_source_without_clearing_failure() {
+        let state = crate::app::AppState::test_with_adversarial_identity_state();
+        state.assert_invariants_for_test();
+        let mut ids: Vec<_> = state.terminals.keys().cloned().collect();
+        ids.sort_by_key(ToString::to_string);
+        assert!(ids.len() >= 2);
+        let destroyed = TerminalInputTarget {
+            terminal_id: ids[0].clone(),
+        };
+        let live = TerminalInputTarget {
+            terminal_id: ids[1].clone(),
+        };
+        let mut app = crate::app::test_support::app_from_state(state);
+        for source in [42, 43, 44] {
+            app.remember_terminal_input(source, &destroyed);
+            if source != 44 {
+                app.remember_terminal_input(source, &live);
+            }
+            app.terminal_input_obligations
+                .get_mut(&source)
+                .unwrap()
+                .failed = source != 42;
+        }
+        app.shutdown_terminal_runtime(&destroyed.terminal_id);
+        for source in [42, 43, 44] {
+            let input = &app.terminal_input_obligations[&source];
+            assert!(!input.touched.contains(&destroyed.terminal_id));
+            assert_eq!(input.touched.contains(&live.terminal_id), source != 44);
+            assert_eq!(input.touched.len(), usize::from(source != 44));
+            assert_eq!(input.failed, source != 42);
+        }
+        assert!(
+            app.admit_terminal_source_key(42, TerminalKey::new(KeyCode::Enter, KeyModifiers::NONE))
+        );
+        assert!(!app
+            .admit_terminal_source_key(43, TerminalKey::new(KeyCode::Enter, KeyModifiers::NONE)));
+        let now = std::time::Instant::now();
+        let mut release = app.begin_checked_input_release_with(
+            44,
+            now + std::time::Duration::from_secs(2),
+            |_, _, _| panic!("retired terminal must not fabricate a receipt"),
+        );
+        assert!(release.touched.is_empty());
+        assert!(release.failed);
+        assert_eq!(release.poll(now), Some(false));
+        app.state.assert_invariants_for_test();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_runtime_without_authoritative_shutdown_still_fails_checked_release() {
+        let (mut app, input, target) = ownership_app(8);
+        let pane = app.state.workspaces[0].tabs[0].root_pane;
+        let runtime = app.state.workspaces[0].test_runtimes.remove(&pane).unwrap();
+        app.terminal_runtimes
+            .insert(target.terminal_id.clone(), runtime);
+        app.remember_terminal_input(42, &target);
+        app.terminal_runtimes.remove(&target.terminal_id);
+        assert!(app.terminal_input_obligations[&42]
+            .touched
+            .contains(&target.terminal_id));
+        let now = std::time::Instant::now();
+        let mut release = app.begin_checked_input_release_with(
+            42,
+            now + std::time::Duration::from_secs(2),
+            |_, _, _| panic!("missing runtime cannot provide a receipt"),
+        );
+        assert!(release.touched.contains(&target.terminal_id));
+        assert!(release.failed);
+        assert_eq!(release.poll(now), Some(false));
+        drop(input);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_shutdown_does_not_ack_or_rewrite_an_in_flight_checked_release() {
+        for outcome in [
+            "written",
+            "error",
+            "disconnected",
+            "timeout",
+            "sticky_failure",
+        ] {
+            let (mut app, mut input, target) = ownership_app(8);
+            let pane = app.state.workspaces[0].tabs[0].root_pane;
+            let runtime = app.state.workspaces[0].test_runtimes.remove(&pane).unwrap();
+            app.terminal_runtimes
+                .insert(target.terminal_id.clone(), runtime);
+            route_owned_key(&mut app, 42, KeyEventKind::Press);
+            input.try_recv().unwrap();
+            app.terminal_input_obligations.get_mut(&42).unwrap().failed =
+                outcome == "sticky_failure";
+            let now = std::time::Instant::now();
+            let deadline = now + std::time::Duration::from_secs(2);
+            let (written, receipt) = std::sync::mpsc::channel();
+            let mut receipt = Some(receipt);
+            let mut release = app.begin_checked_input_release_with(42, deadline, |_, bytes, _| {
+                assert_eq!(bytes, Bytes::from_static(b"\x1b[97;1:3u"));
+                Ok(receipt.take().unwrap())
+            });
+            assert!(!app.terminal_input_obligations.contains_key(&42));
+            app.shutdown_terminal_runtime(&target.terminal_id);
+            assert_eq!(release.pressed.len(), 1);
+            assert_eq!(release.pressed[0].target, target);
+            assert_eq!(release.touched.len(), 1);
+            assert!(release.touched.contains(&target.terminal_id));
+            assert_eq!(release.receipts.len(), 1);
+            assert_eq!(release.failed, outcome == "sticky_failure");
+            assert_eq!(release.poll(now), None, "{outcome}: shutdown is not an ACK");
+            match outcome {
+                "written" | "sticky_failure" => written.send(Ok(())).unwrap(),
+                "error" => written
+                    .send(Err(std::io::Error::other("write failed")))
+                    .unwrap(),
+                "disconnected" => drop(written),
+                "timeout" => {
+                    assert_eq!(release.poll(deadline), Some(false));
+                    continue;
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(release.poll(now), Some(outcome == "written"));
+        }
     }
 
     #[cfg(unix)]
