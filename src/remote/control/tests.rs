@@ -263,6 +263,64 @@ mod controlled {
             command
         }
 
+        fn executable(&self, path: &str, body: &str) -> PathBuf {
+            let path = self.root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        }
+
+        fn remote(&self, binary: &str, operation: &ControlOperation, bridge: bool) -> Command {
+            // Execute the actual final SSH argument, not a reconstructed argv.
+            let overrides = REMOTE_ENV_KEYS
+                .iter()
+                .map(|key| format!("export {key}=wrong\n"))
+                .collect::<String>();
+            let ssh = self.executable(
+                "fake-ssh",
+                &format!(
+                    "printf 'ssh\\n' >> ssh-calls\nfor last do :; done\n{overrides}exec /bin/sh -c \"$last\""
+                ),
+            );
+            fs::create_dir_all(self.root.join("path")).unwrap();
+            let env = self.root.join("path/env");
+            if !env.exists() {
+                std::os::unix::fs::symlink("/usr/bin/env", env).unwrap();
+            }
+            let endpoint = Endpoint::new("test-host".into(), "named-session".into(), binary.into())
+                .unwrap()
+                .with_ssh_program(ssh);
+            let mut command = if bridge {
+                endpoint.stream_command(&["client-bridge".into()])
+            } else {
+                ssh_command(&endpoint, operation)
+            };
+            command
+                .env_clear()
+                .env("HOME", self.root.join("home ' ; $literal"))
+                .env("USER", "kitsune-discovery-test")
+                .env("PATH", self.root.join("path"))
+                .current_dir(&self.root);
+            command
+        }
+
+        fn run_remote(
+            &self,
+            command: Command,
+            operation: &ControlOperation,
+        ) -> Result<Value, ControlError> {
+            run(
+                command,
+                &endpoint(),
+                operation,
+                &AtomicBool::new(false),
+                Instant::now(),
+                Duration::from_secs(2),
+                crate::platform::nonblocking_child_pipes,
+            )
+        }
+
         fn run(&self, script: &str, operation: &ControlOperation) -> Result<Value, ControlError> {
             run(
                 self.shell(script),
@@ -305,6 +363,324 @@ mod controlled {
 
     fn reply_script(value: &Value) -> String {
         format!("printf '%s' {}", quote(&value.to_string()))
+    }
+
+    #[test]
+    fn discovery_local_bin_dispatches_describe_focus_and_bridge_once() {
+        for (operation, bridge) in [
+            (ControlOperation::Describe, false),
+            (focus(), false),
+            (ControlOperation::Describe, true),
+        ] {
+            let fixture = Fixture::new();
+            let reply = if matches!(operation, ControlOperation::FocusWorkspace { .. }) {
+                acknowledgement(&operation)
+            } else {
+                describe()
+            };
+            let assert_cleared = REMOTE_ENV_KEYS
+                .iter()
+                .map(|key| format!("[ -z \"${{{key}+x}}\" ] || exit 9\n"))
+                .collect::<String>();
+            fixture.executable(
+                "home ' ; $literal/.local/bin/kitsune",
+                &format!(
+                    "{assert_cleared}printf 'dispatch\\n' >> calls\nprintf '%s\\n' \"$@\" > argv\n{}",
+                    reply_script(&reply)
+                ),
+            );
+            let command = fixture.remote("kitsune", &operation, bridge);
+            assert_eq!(fixture.run_remote(command, &operation).unwrap(), reply);
+            assert_eq!(
+                fs::read_to_string(fixture.root.join("calls")).unwrap(),
+                "dispatch\n"
+            );
+            assert_eq!(
+                fs::read_to_string(fixture.root.join("ssh-calls")).unwrap(),
+                "ssh\n"
+            );
+            let expected = if bridge {
+                vec!["--session=named-session".into(), "client-bridge".into()]
+            } else {
+                match operation {
+                    ControlOperation::Describe => vec![
+                        "--session=named-session".into(),
+                        "api".into(),
+                        "describe".into(),
+                    ],
+                    ControlOperation::FocusWorkspace {
+                        workspace_id,
+                        expected_incarnation,
+                    } => vec![
+                        "--session=named-session".into(),
+                        "api".into(),
+                        "focus-workspace".into(),
+                        format!("--expected-incarnation={expected_incarnation}"),
+                        "--".into(),
+                        workspace_id,
+                    ],
+                }
+            };
+            assert_eq!(
+                fs::read_to_string(fixture.root.join("argv")).unwrap(),
+                format!("{}\n", expected.join("\n"))
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_path_precedence_skips_nonexecutable_files_and_directories() {
+        let fixture = Fixture::new();
+        fixture.executable("home ' ; $literal/.local/bin/kitsune", "exit 91");
+        fs::create_dir_all(fixture.root.join("directory/kitsune")).unwrap();
+        let nonexec = fixture.executable("nonexec/kitsune", "exit 92");
+        fs::set_permissions(nonexec, fs::Permissions::from_mode(0o600)).unwrap();
+        fixture.executable("first ' ; $literal/kitsune", &reply_script(&describe()));
+        fixture.executable("second/kitsune", "exit 93");
+        let operation = ControlOperation::Describe;
+        let mut command = fixture.remote("kitsune", &operation, false);
+        let path = std::env::join_paths(
+            [
+                "directory",
+                "nonexec",
+                "first ' ; $literal",
+                "second",
+                "path",
+            ]
+            .map(|path| fixture.root.join(path)),
+        )
+        .unwrap();
+        command.env("PATH", path);
+        assert_eq!(fixture.run_remote(command, &operation).unwrap(), describe());
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("ssh-calls")).unwrap(),
+            "ssh\n"
+        );
+    }
+
+    #[test]
+    fn discovery_preserves_empty_relative_and_literal_path_components() {
+        for (directory, path) in [
+            (".", ":path"),
+            (".", "path:"),
+            (".", "path::missing"),
+            ("relative", "relative:path"),
+            ("-relative", "-relative:path"),
+            ("literal*[?] ' ; $HOME", "literal*[?] ' ; $HOME:path"),
+        ] {
+            let fixture = Fixture::new();
+            fixture.executable(&format!("{directory}/kitsune"), &reply_script(&describe()));
+            fixture.executable("home ' ; $literal/.local/bin/kitsune", "exit 91");
+            let operation = ControlOperation::Describe;
+            let mut command = fixture.remote("kitsune", &operation, false);
+            command.env("PATH", path);
+            assert_eq!(
+                fixture.run_remote(command, &operation).unwrap(),
+                describe(),
+                "PATH={path}"
+            );
+            assert_eq!(
+                fs::read_to_string(fixture.root.join("ssh-calls")).unwrap(),
+                "ssh\n"
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_home_local_precedes_home_nix_profile() {
+        let fixture = Fixture::new();
+        let local = fixture.executable(
+            "home ' ; $literal/.local/bin/kitsune",
+            &reply_script(&describe()),
+        );
+        let operation = ControlOperation::Describe;
+        // Redirect every system fallback ahead of the user profile inside the
+        // fixture, so neither this test nor its ordering depends on host installs.
+        let base = fixture.remote("kitsune", &operation, false);
+        let mut argv = remote_prefix(&endpoint());
+        let resolver = argv
+            .iter_mut()
+            .find(|arg| arg.starts_with("remaining="))
+            .unwrap();
+        for prefix in ["/home/linuxbrew/", "/opt/homebrew/", "/usr/local/"] {
+            let isolated = fixture
+                .root
+                .join("absent")
+                .join(prefix.trim_start_matches('/'));
+            *resolver = resolver.replace(prefix, &quote(isolated.to_str().unwrap()));
+        }
+        fixture.executable("home ' ; $literal/.nix-profile/bin/kitsune", "exit 93");
+        argv.extend(["api".into(), "describe".into()]);
+        let mut command = fixture.shell(&quoted_command(&argv));
+        command.env_clear();
+        for (key, value) in base.get_envs() {
+            if let Some(value) = value {
+                command.env(key, value);
+            }
+        }
+        assert_eq!(fixture.run_remote(command, &operation).unwrap(), describe());
+        fs::remove_file(local).unwrap();
+        fixture.executable(
+            "home ' ; $literal/.nix-profile/bin/kitsune",
+            &reply_script(&describe()),
+        );
+        let mut command = fixture.shell(&quoted_command(&argv));
+        command.env_clear();
+        for (key, value) in base.get_envs() {
+            if let Some(value) = value {
+                command.env(key, value);
+            }
+        }
+        assert_eq!(fixture.run_remote(command, &operation).unwrap(), describe());
+    }
+
+    #[test]
+    fn discovery_never_retries_failed_selected_focus_or_bridge() {
+        for bridge in [false, true] {
+            let fixture = Fixture::new();
+            fixture.executable("path/kitsune", "printf 'selected\\n' >> calls; exit 42");
+            fixture.executable(
+                "home ' ; $literal/.local/bin/kitsune",
+                "printf 'fallback\\n' >> calls; exit 43",
+            );
+            let operation = focus();
+            let command = fixture.remote("kitsune", &operation, bridge);
+            assert_eq!(
+                fixture.run_remote(command, &operation).unwrap_err().code,
+                "remote_outcome_unknown"
+            );
+            assert_eq!(
+                fs::read_to_string(fixture.root.join("calls")).unwrap(),
+                "selected\n"
+            );
+            assert_eq!(
+                fs::read_to_string(fixture.root.join("ssh-calls")).unwrap(),
+                "ssh\n"
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_never_falls_back_after_selected_executable_cannot_start() {
+        for bridge in [false, true] {
+            let fixture = Fixture::new();
+            let selected = fixture.executable("path/kitsune", "exit 42");
+            // It passes -f/-x, but exec fails before an interpreter can run it.
+            fs::write(
+                selected,
+                format!(
+                    "#!{}\nexit 42\n",
+                    fixture.root.join("absent-interpreter").display()
+                ),
+            )
+            .unwrap();
+            fixture.executable(
+                "home ' ; $literal/.local/bin/kitsune",
+                "printf 'fallback\\n' >> fallback-calls; exit 43",
+            );
+            let operation = focus();
+            let command = fixture.remote("kitsune", &operation, bridge);
+            assert_eq!(
+                fixture.run_remote(command, &operation).unwrap_err().code,
+                "remote_outcome_unknown"
+            );
+            assert!(!fixture.root.join("fallback-calls").exists());
+            assert_eq!(
+                fs::read_to_string(fixture.root.join("ssh-calls")).unwrap(),
+                "ssh\n"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_binary_is_literal_without_discovery_or_expansion() {
+        for name in ["literal ' ; $(id) $HOME binary", "~/$HOME/kitsune"] {
+            let fixture = Fixture::new();
+            let binary = fixture.executable(name, &reply_script(&describe()));
+            fixture.executable(
+                "path/kitsune",
+                "printf 'unexpected\n' >> fallback-calls; exit 94",
+            );
+            let operation = ControlOperation::Describe;
+            let binary = if name.starts_with('~') {
+                // Include a slash so env executes this exact relative pathname.
+                name
+            } else {
+                binary.to_str().unwrap()
+            };
+            let command = fixture.remote(binary, &operation, false);
+            assert_eq!(fixture.run_remote(command, &operation).unwrap(), describe());
+            let missing = format!("{binary}.missing");
+            let command = fixture.remote(&missing, &operation, false);
+            assert_eq!(
+                fixture.run_remote(command, &operation).unwrap_err().code,
+                "remote_execution_failed"
+            );
+            assert!(!fixture.root.join("fallback-calls").exists());
+        }
+    }
+
+    #[test]
+    fn discovery_missing_binary_is_silent_bounded_and_guards_unset_home_and_user() {
+        let fixture = Fixture::new();
+        let operation = ControlOperation::Describe;
+        let base = fixture.remote("kitsune", &operation, false);
+        let mut argv = remote_prefix(&endpoint());
+        let resolver = argv
+            .iter_mut()
+            .find(|arg| arg.starts_with("remaining="))
+            .unwrap();
+        // Keep this negative test independent of any system-wide installation.
+        // Other discovery tests execute the unmodified generated SSH command.
+        for prefix in [
+            "/home/linuxbrew/",
+            "/opt/homebrew/",
+            "/usr/local/",
+            "/etc/profiles/",
+            "/nix/var/",
+            "/run/current-system/",
+        ] {
+            let isolated = fixture
+                .root
+                .join("absent")
+                .join(prefix.trim_start_matches('/'));
+            *resolver = resolver.replace(prefix, &quote(isolated.to_str().unwrap()));
+        }
+        argv.extend(["api".into(), "describe".into()]);
+        let remote = quoted_command(&argv);
+        for unset in [false, true] {
+            let args: Vec<_> = base
+                .get_args()
+                .map(|s| s.to_str().unwrap().to_owned())
+                .collect();
+            let mut ssh_args = args[..args.len() - 1].to_vec();
+            ssh_args.push(remote.clone());
+            // Check raw exit/streams, then let the bounded runner validate its
+            // usual fixture response. No unbounded Command::output is needed.
+            let script = format!(
+                "{} {} > missing-out 2> missing-err\nstatus=$?\n[ \"$status\" -eq 127 ] && [ ! -s missing-out ] || exit 95\n{}",
+                quote(base.get_program().to_str().unwrap()),
+                quoted_command(&ssh_args),
+                reply_script(&describe())
+            );
+            let mut wrapper = fixture.shell(&script);
+            wrapper.env_clear();
+            for (key, value) in base.get_envs() {
+                if let Some(value) = value {
+                    wrapper.env(key, value);
+                }
+            }
+            if unset {
+                wrapper.env_remove("HOME").env_remove("USER");
+            }
+            assert_eq!(fixture.run_remote(wrapper, &operation).unwrap(), describe());
+            let stderr = fs::read_to_string(fixture.root.join("missing-err")).unwrap();
+            assert!(
+                stderr.contains("remote executable not found in PATH or known install locations")
+            );
+            assert!(stderr.contains("explicit remote binary path"));
+            assert!(stderr.len() < 256);
+        }
     }
 
     #[test]

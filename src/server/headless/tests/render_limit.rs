@@ -66,6 +66,273 @@ pub(super) fn alternating_frame() -> FrameData {
 }
 
 #[test]
+fn ordinary_periodic_keyframe_backpressure_retries_latest_once() {
+    periodic_keyframe_backpressure_retries_latest_once(false);
+}
+
+#[test]
+fn retained_periodic_keyframe_backpressure_retries_latest_once() {
+    periodic_keyframe_backpressure_retries_latest_once(true);
+}
+
+fn periodic_keyframe_backpressure_retries_latest_once(retained: bool) {
+    use crate::server::render_stream::{ClientRenderState, TERMINAL_REPLAY_MAX_FRAMES};
+
+    for repaint in [false, true] {
+        let mut state = AppState::test_new();
+        state.workspaces = vec![crate::workspace::Workspace::test_new("keyframe")];
+        state.active = Some(0);
+        state.mode = app::Mode::Terminal;
+        state.ensure_test_terminals();
+        let pane = state.workspaces[0].focused_pane_id().unwrap();
+        let terminal = state.terminal_id_for_pane(0, pane).unwrap().clone();
+        let mut app = crate::app::test_support::app_from_state(state);
+        let (runtime, _input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.terminal_runtimes.insert(terminal.clone(), runtime);
+        let mut fixture = Fixture::new(app);
+        let server = fixture.server.as_mut().unwrap();
+        let (writer, _control, render) = test_client_writer();
+        server.clients.insert(
+            1,
+            ClientConnection::new(
+                (80, 24),
+                Default::default(),
+                Default::default(),
+                None,
+                1,
+                RenderEncoding::TerminalAnsi,
+                Some(writer.clone()),
+            ),
+        );
+        server.foreground_client_id = Some(1);
+        server.render_and_stream();
+        render.try_recv().expect("initial baseline");
+        let initial = server.clients[&1]
+            .render_state
+            .last_frame()
+            .unwrap()
+            .clone();
+        let client = server.clients.get_mut(&1).unwrap();
+        client.render_state = ClientRenderState::new(RenderEncoding::TerminalAnsi);
+        let baseline = fill_terminal_replay_chain(&mut client.render_state, initial);
+        let budget = client.render_state.terminal_replay_chain();
+        if repaint {
+            client.request_repaint();
+        }
+        writer.render.try_send(vec![0]).unwrap();
+
+        let mut broken = Vec::new();
+        let mut latest = baseline.clone();
+        for symbol in ["Y", "Z"] {
+            latest.cells[0].symbol = symbol.into();
+            if retained {
+                assert!(!server.send_retained_frame_to_client(1, latest.clone(), &mut broken));
+            } else {
+                server
+                    .app
+                    .terminal_runtimes
+                    .get(&terminal)
+                    .unwrap()
+                    .test_process_pty_bytes(format!("\r{symbol}").as_bytes());
+                server.render_and_stream();
+            }
+            let client = &server.clients[&1];
+            assert_eq!(
+                client.render_state.terminal_seq(),
+                Some(TERMINAL_REPLAY_MAX_FRAMES as u64)
+            );
+            assert_eq!(client.render_state.terminal_replay_chain(), budget);
+            assert_frame_data_eq(client.render_state.last_frame().unwrap(), &baseline);
+            assert!(matches!(
+                &client.render_state,
+                ClientRenderState::TerminalAnsi { repaint_pending, .. } if *repaint_pending == repaint
+            ));
+            assert_eq!(client.deferred_render(), DeferredRender::Full);
+        }
+        assert!(broken.is_empty());
+        assert_eq!(render.try_recv().unwrap(), vec![0]);
+        assert!(render.try_recv().is_err());
+        assert_eq!(
+            server.handle_server_event_with_render_impact(ServerEvent::ClientWriterDrained {
+                client_id: 1,
+            }),
+            RenderImpact::Full
+        );
+        // Exercise each producer's retry against the latest candidate after
+        // writer-drained has released its deferred-render flag.
+        if retained {
+            assert!(server.send_retained_frame_to_client(1, latest.clone(), &mut broken));
+        } else {
+            server.render_and_stream();
+        }
+        let ServerMessage::Terminal(sent) = read_server_message(render.try_recv().unwrap()) else {
+            panic!("expected periodic terminal keyframe");
+        };
+        assert!(sent.full);
+        assert_eq!(sent.seq, TERMINAL_REPLAY_MAX_FRAMES as u64 + 1);
+        let client = &server.clients[&1];
+        let committed = client.render_state.last_frame().unwrap();
+        if retained {
+            assert_frame_data_eq(committed, &latest);
+        } else {
+            assert!(committed.cells.iter().any(|cell| cell.symbol == "Z"));
+            assert!(!committed.cells.iter().any(|cell| cell.symbol == "Y"));
+        }
+        // A periodic full retains encoder history and must not use the initial
+        // frame's clear-screen policy, including when repaint was requested.
+        let mut expected_state = ClientRenderState::new(RenderEncoding::TerminalAnsi);
+        fill_terminal_replay_chain(&mut expected_state, baseline.clone());
+        if repaint {
+            expected_state.request_repaint();
+        }
+        let expected = expected_state.prepare_frame(committed.clone()).unwrap();
+        let ServerMessage::Terminal(expected) = expected.message() else {
+            panic!("expected periodic full frame");
+        };
+        assert!(expected.full);
+        assert_eq!(sent.seq, expected.seq);
+        assert_eq!(sent.bytes, expected.bytes);
+        assert!(
+            !sent
+                .bytes
+                .windows(b"\x1b[2J".len())
+                .any(|bytes| bytes == b"\x1b[2J"),
+            "periodic full must repaint without clearing the screen"
+        );
+        assert_eq!(
+            client.render_state.terminal_replay_chain(),
+            Some((1, sent.bytes.len()))
+        );
+        assert_eq!(client.deferred_render(), DeferredRender::None);
+        assert!(matches!(
+            &client.render_state,
+            ClientRenderState::TerminalAnsi {
+                repaint_pending: false,
+                ..
+            }
+        ));
+        assert!(!server.handle_server_event(ServerEvent::ClientWriterDrained { client_id: 1 }));
+        if retained {
+            assert!(server.send_retained_frame_to_client(1, latest, &mut broken));
+        } else {
+            server.render_and_stream();
+        }
+        assert!(render.try_recv().is_err());
+        assert_eq!(
+            server.clients[&1].render_state.terminal_seq(),
+            Some(sent.seq)
+        );
+        assert_eq!(
+            server.clients[&1].render_state.terminal_replay_chain(),
+            Some((1, sent.bytes.len()))
+        );
+    }
+}
+
+#[test]
+fn periodic_full_overflow_preserves_embedded_close_and_ordinary_skip() {
+    use crate::server::render_stream::{ClientRenderState, TERMINAL_REPLAY_MAX_FRAMES};
+
+    for embedded in [false, true] {
+        let app = crate::app::test_support::app_from_state(AppState::test_new());
+        let mut fixture = Fixture::new(app);
+        let server = fixture.server.as_mut().unwrap();
+        let (writer, control, render) = test_client_writer();
+        let mut client = ClientConnection::new(
+            (512, 256),
+            Default::default(),
+            Default::default(),
+            None,
+            1,
+            RenderEncoding::TerminalAnsi,
+            Some(writer),
+        );
+        client.embedded_app = embedded;
+        let baseline = fill_terminal_replay_chain(&mut client.render_state, alternating_frame());
+        let budget = client.render_state.terminal_replay_chain();
+        let mut next = baseline.clone();
+        next.cells[1].symbol = "Y".into();
+
+        // The same update is a legal diff before rollover. Seed the large
+        // baseline locally rather than sending an already oversized full.
+        let mut short_chain = ClientRenderState::new(RenderEncoding::TerminalAnsi);
+        let initial = short_chain.prepare_frame(baseline.clone()).unwrap();
+        short_chain.commit_sent_frame(initial);
+        let diff = short_chain.prepare_frame(next.clone()).unwrap();
+        assert!(matches!(diff.message(), ServerMessage::Terminal(frame) if !frame.full));
+        assert!(HeadlessServer::frame_server_message(diff.message()).is_ok());
+        let periodic = client.render_state.prepare_frame(next.clone()).unwrap();
+        assert!(matches!(periodic.message(), ServerMessage::Terminal(frame) if frame.full));
+        assert!(matches!(
+            HeadlessServer::frame_server_message(periodic.message()),
+            Err(protocol::FramingError::Oversized {
+                max: MAX_FRAME_SIZE,
+                ..
+            })
+        ));
+        server.clients.insert(1, client);
+        let mut broken = Vec::new();
+        assert!(!server.send_retained_frame_to_client(1, next.clone(), &mut broken));
+        assert_eq!(broken, if embedded { vec![1] } else { Vec::new() });
+        let client = &server.clients[&1];
+        assert_eq!(
+            client.render_state.terminal_seq(),
+            Some(TERMINAL_REPLAY_MAX_FRAMES as u64)
+        );
+        assert_eq!(client.render_state.terminal_replay_chain(), budget);
+        assert_frame_data_eq(client.render_state.last_frame().unwrap(), &baseline);
+        for id in broken.drain(..) {
+            server.remove_client_and_resize_if_needed(id);
+        }
+        assert_eq!(server.clients.contains_key(&1), !embedded);
+        if embedded {
+            assert_eq!(
+                read_server_shutdown_reason(control.try_recv().unwrap()).as_deref(),
+                Some(protocol::EMBEDDED_RENDER_LIMIT_REASON)
+            );
+        }
+        assert!(control.try_recv().is_err());
+        assert!(render.try_recv().is_err());
+        if !embedded {
+            // A second small diff cannot bypass the still-due full frame. Once
+            // the screen fits again, a full baseline recovers the same client.
+            next.cells[1].symbol = "Z".into();
+            assert!(!server.send_retained_frame_to_client(1, next.clone(), &mut broken));
+            assert!(broken.is_empty() && render.try_recv().is_err());
+            assert_eq!(
+                server.clients[&1].render_state.terminal_replay_chain(),
+                budget
+            );
+            assert_frame_data_eq(
+                server.clients[&1].render_state.last_frame().unwrap(),
+                &baseline,
+            );
+            for cell in &mut next.cells {
+                cell.fg = 0;
+            }
+            assert!(server.send_retained_frame_to_client(1, next.clone(), &mut broken));
+            let ServerMessage::Terminal(sent) =
+                read_server_message(render.try_recv().expect("recovered full baseline"))
+            else {
+                panic!("expected terminal frame");
+            };
+            assert!(sent.full);
+            assert_eq!(sent.seq, TERMINAL_REPLAY_MAX_FRAMES as u64 + 1);
+            let client = &server.clients[&1];
+            assert_frame_data_eq(client.render_state.last_frame().unwrap(), &next);
+            assert_eq!(
+                client.render_state.terminal_replay_chain(),
+                Some((1, sent.bytes.len()))
+            );
+            assert!(server.send_retained_frame_to_client(1, next, &mut broken));
+            assert!(broken.is_empty() && render.try_recv().is_err());
+            assert!(control.try_recv().is_err());
+        }
+        assert!(!server.shutting_down && !server.should_quit.load(Ordering::Acquire));
+    }
+}
+
+#[test]
 fn retained_render_overflow_notifies_and_removes_only_embedded_app_clients() {
     for embedded in [false, true] {
         let mut state = AppState::test_with_adversarial_identity_state();

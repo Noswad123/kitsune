@@ -9,6 +9,13 @@ use crate::protocol::render_ansi::{BlitEncoder, EncodedBlit};
 use crate::protocol::{CursorState, FrameData, RenderEncoding, ServerMessage, TerminalFrame};
 use crate::terminal::TerminalRuntimeRegistry;
 
+#[cfg(test)]
+mod tests;
+
+// A replay chain includes its full baseline and final ANSI payloads, including graphics.
+pub(crate) const TERMINAL_REPLAY_MAX_FRAMES: usize = 128;
+pub(crate) const TERMINAL_REPLAY_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 /// Per-client render baseline for the negotiated render encoding.
 pub(crate) enum ClientRenderState {
     /// Semantic clients compare full frame data and skip identical frames.
@@ -18,6 +25,8 @@ pub(crate) enum ClientRenderState {
         blit_encoder: BlitEncoder,
         seq: u64,
         repaint_pending: bool,
+        replay_frames: usize,
+        replay_bytes: usize,
     },
 }
 
@@ -29,6 +38,8 @@ impl ClientRenderState {
                 blit_encoder: BlitEncoder::new(),
                 seq: 0,
                 repaint_pending: false,
+                replay_frames: 0,
+                replay_bytes: 0,
             },
         }
     }
@@ -39,10 +50,14 @@ impl ClientRenderState {
             Self::TerminalAnsi {
                 blit_encoder,
                 repaint_pending,
+                replay_frames,
+                replay_bytes,
                 ..
             } => {
                 *blit_encoder = BlitEncoder::new();
                 *repaint_pending = false;
+                *replay_frames = 0;
+                *replay_bytes = 0;
             }
         }
     }
@@ -78,12 +93,24 @@ impl ClientRenderState {
                 blit_encoder,
                 seq,
                 repaint_pending,
+                replay_frames,
+                replay_bytes,
             } => {
                 if !*repaint_pending && blit_encoder.is_current(&frame) {
                     crate::render_prof::event("prepare_frame.ansi.skip_current");
                     return None;
                 }
                 let mut encoded = blit_encoder.encode(&frame, *repaint_pending);
+                insert_graphics_before_sync_end(&mut encoded.bytes, &frame.graphics);
+                if !encoded.full
+                    && (*replay_frames >= TERMINAL_REPLAY_MAX_FRAMES
+                        || encoded.bytes.len()
+                            > TERMINAL_REPLAY_MAX_BYTES.saturating_sub(*replay_bytes))
+                {
+                    // Re-encode from the committed baseline, never the unsent candidate.
+                    encoded = blit_encoder.encode(&frame, true);
+                    insert_graphics_before_sync_end(&mut encoded.bytes, &frame.graphics);
+                }
                 crate::render_prof::event("prepare_frame.ansi.changed");
                 crate::render_prof::counter("prepare_frame.ansi.bytes", encoded.bytes.len() as u64);
                 if encoded.full {
@@ -91,7 +118,6 @@ impl ClientRenderState {
                 } else {
                     crate::render_prof::event("prepare_frame.ansi.partial");
                 }
-                insert_graphics_before_sync_end(&mut encoded.bytes, &frame.graphics);
                 crate::render_prof::counter(
                     "prepare_frame.graphics.bytes",
                     frame.graphics.len() as u64,
@@ -131,6 +157,8 @@ impl ClientRenderState {
                     blit_encoder,
                     seq,
                     repaint_pending,
+                    replay_frames,
+                    replay_bytes,
                 },
                 PreparedRender::TerminalAnsi {
                     frame,
@@ -138,11 +166,30 @@ impl ClientRenderState {
                     ..
                 },
             ) => {
+                if encoded.full {
+                    *replay_frames = 1;
+                    *replay_bytes = encoded.bytes.len();
+                } else {
+                    *replay_frames += 1;
+                    *replay_bytes += encoded.bytes.len();
+                }
                 blit_encoder.commit(frame, encoded);
                 *seq += 1;
                 *repaint_pending = false;
             }
             _ => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_replay_chain(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::Semantic { .. } => None,
+            Self::TerminalAnsi {
+                replay_frames,
+                replay_bytes,
+                ..
+            } => Some((*replay_frames, *replay_bytes)),
         }
     }
 

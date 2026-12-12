@@ -6499,6 +6499,28 @@ mod tests {
         )
     }
 
+    fn fill_terminal_replay_chain(
+        state: &mut crate::server::render_stream::ClientRenderState,
+        mut frame: FrameData,
+    ) -> FrameData {
+        use crate::server::render_stream::{TERMINAL_REPLAY_MAX_BYTES, TERMINAL_REPLAY_MAX_FRAMES};
+
+        // Seed committed history directly; transport behavior is exercised at rollover.
+        for tick in 0..TERMINAL_REPLAY_MAX_FRAMES {
+            frame.cells[0].symbol = if tick % 2 == 0 { "a" } else { "b" }.into();
+            let prepared = state.prepare_frame(frame.clone()).unwrap();
+            let ServerMessage::Terminal(terminal) = prepared.message() else {
+                panic!("expected terminal frame");
+            };
+            assert_eq!(terminal.full, tick == 0);
+            state.commit_sent_frame(prepared);
+        }
+        let (frames, bytes) = state.terminal_replay_chain().unwrap();
+        assert_eq!(frames, TERMINAL_REPLAY_MAX_FRAMES);
+        assert!(bytes < TERMINAL_REPLAY_MAX_BYTES);
+        frame
+    }
+
     fn retained_test_server(
         initial_screen: &[u8],
     ) -> (

@@ -252,12 +252,13 @@ fn describe_accepts_contract_one_without_outer_build_or_protocol_equality() {
     assert!(environment
         .lines()
         .any(|line| line == format!("SSH_AUTH_SOCK={}", fixture.root.join("agent").display())));
-    assert_eq!(
-        fixture.argv(),
-        expected_argv(format!(
-            "{REMOTE_PREFIX}'kitsune' '--session=selected' 'api' 'describe'"
-        ))
-    );
+    let argv = fixture.argv();
+    let remote = argv.last().unwrap();
+    // Keep the SSH policy, cleared environment and operation arguments fixed,
+    // without duplicating the resolver implementation as a string snapshot.
+    assert!(remote.starts_with(&format!("{REMOTE_PREFIX}'/bin/sh' '-c' '")));
+    assert!(remote.ends_with("'kitsune-resolver' '--session=selected' 'api' 'describe'"));
+    assert_eq!(argv, expected_argv(remote.clone()));
 }
 
 #[test]

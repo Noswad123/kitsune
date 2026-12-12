@@ -192,11 +192,9 @@ fn remote_prefix(endpoint: &Endpoint) -> Vec<String> {
     for key in REMOTE_ENV_KEYS {
         argv.extend(["-u".to_owned(), (*key).to_owned()]);
     }
-    argv.extend([
-        "--".to_owned(),
-        endpoint.binary.clone(),
-        format!("--session={}", endpoint.session),
-    ]);
+    argv.push("--".to_owned());
+    super::binary::append_command(&mut argv, &endpoint.binary);
+    argv.push(format!("--session={}", endpoint.session));
     argv
 }
 

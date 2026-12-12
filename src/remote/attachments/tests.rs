@@ -69,7 +69,8 @@ fn streaming_command_reuses_control_security_and_quotes_each_bridge_argument() {
     assert_eq!(args[args.len() - 3], "--");
     assert_eq!(args[args.len() - 2], "fixture");
     let remote = args.last().unwrap();
-    assert!(remote.contains("'--' 'kitsune' '--session=remote' 'client-bridge'"));
+    assert!(remote.contains("'--' '/bin/sh' '-c' "));
+    assert!(remote.contains("'kitsune-resolver' '--session=remote' 'client-bridge'"));
     assert!(remote.ends_with(
         "'--expected-incarnation=owner'\\'' ; echo bad' '--nonce=nonce' '--cols=80' '--rows=24'"
     ));
@@ -1166,6 +1167,305 @@ mod processes {
     }
 
     #[test]
+    fn producer_count_keyframes_keep_attachment_ready_with_and_without_api_reader() {
+        for active_reader in [false, true] {
+            producer_keyframes_keep_attachment_ready(active_reader, false);
+        }
+    }
+
+    #[test]
+    fn producer_byte_keyframes_keep_attachment_ready_with_and_without_api_reader() {
+        for active_reader in [false, true] {
+            producer_keyframes_keep_attachment_ready(active_reader, true);
+        }
+    }
+
+    fn producer_keyframes_keep_attachment_ready(active_reader: bool, byte_dominated: bool) {
+        use crate::ghostty::{RenderState, RowCells, RowIterator, Terminal};
+        use crate::protocol::render_ansi::BlitEncoder;
+        use crate::protocol::{CellData, FrameData, RenderEncoding, ServerMessage};
+        use crate::remote::attachment_protocol::{self as protocol, OutputMessage, OutputRecord};
+        use crate::server::render_stream::{
+            ClientRenderState, TERMINAL_REPLAY_MAX_BYTES, TERMINAL_REPLAY_MAX_FRAMES,
+        };
+
+        // Declare the fixture first: Manager Drop cancels/joins both workers and
+        // reaps the peer before Fixture Drop checks PIDs and removes the mailbox.
+        let fixture = Fixture::new();
+        let mut manager = manager();
+        fixture.install(&mut manager);
+        let mut request = params("owner");
+        request.target = "producer".into();
+        request.cols = 12;
+        request.rows = 3;
+        let opened = manager.open(request).unwrap();
+        let target = target(&opened);
+        let mut producer = ClientRenderState::new(RenderEncoding::TerminalAnsi);
+        let mut frame = FrameData {
+            width: 12,
+            height: 3,
+            cells: vec![
+                CellData {
+                    symbol: " ".into(),
+                    fg: 0,
+                    bg: 0,
+                    modifier: 0,
+                    skip: false,
+                    hyperlink: None,
+                };
+                36
+            ],
+            cursor: None,
+            hyperlinks: Vec::new(),
+            // Bounded valid ANSI padding, not a fabricated full flag. Five of
+            // these final payloads fit the producer byte budget, six do not.
+            graphics: if byte_dominated {
+                b"\x1b[0m".repeat(192 * 1024)
+            } else {
+                Vec::new()
+            },
+        };
+        let total = if byte_dominated { 11 } else { 1025 };
+        let mut full_count = 0;
+        let mut baseline = 0;
+        let mut chain_bytes = 0;
+        let mut reader_cursor = None;
+        let read = |after_cursor| AttachmentReadParams {
+            attachment_id: target.attachment_id.clone(),
+            generation: target.generation,
+            after_cursor,
+            max_bytes: 4 * 1024 * 1024,
+        };
+
+        for tick in 0..total {
+            frame.cells[0].symbol = (tick % 10).to_string();
+            let prepared = producer.prepare_frame(frame.clone()).unwrap();
+            let ServerMessage::Terminal(sent) = prepared.message() else {
+                panic!("expected producer TerminalFrame");
+            };
+            let sent = sent.clone();
+            assert_eq!(sent.seq, tick as u64 + 1);
+            assert!(sent.bytes.starts_with(b"\x1b["));
+            if sent.full {
+                if tick > 0 {
+                    if byte_dominated {
+                        assert!(sent.seq - baseline < TERMINAL_REPLAY_MAX_FRAMES as u64);
+                        assert!(chain_bytes + sent.bytes.len() > TERMINAL_REPLAY_MAX_BYTES);
+                    } else {
+                        assert_eq!(sent.seq - baseline, TERMINAL_REPLAY_MAX_FRAMES as u64);
+                    }
+                }
+                baseline = sent.seq;
+                chain_bytes = 0;
+                full_count += 1;
+            }
+            chain_bytes += sent.bytes.len();
+            assert!(chain_bytes <= TERMINAL_REPLAY_MAX_BYTES);
+            let record = protocol::encode_output(&OutputRecord {
+                version: protocol::VERSION,
+                message: OutputMessage::Frame {
+                    seq: sent.seq,
+                    cols: sent.width,
+                    rows: sent.height,
+                    full: sent.full,
+                    data_base64: STANDARD.encode(&sent.bytes),
+                },
+            })
+            .unwrap();
+            // Atomic, single-record mailbox bounds disk use even for byte-heavy
+            // frames. The peer forwards these exact bytes, never frame(full).
+            std::fs::write(fixture.root.join("next-record.tmp"), record).unwrap();
+            std::fs::rename(
+                fixture.root.join("next-record.tmp"),
+                fixture.root.join("next-record"),
+            )
+            .unwrap();
+            producer.commit_sent_frame(prepared);
+
+            // No successor is available to mask a transient Resyncing phase or
+            // recover a dropped frame. Check the gate while waiting as well.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                manager.poll();
+                let state = lock(&manager.entries[0].shared);
+                assert!(!state.input_gate_closed);
+                assert!(state.resize.is_none());
+                assert!(
+                    state.info.phase == AttachmentPhase::Ready
+                        || (tick == 0
+                            && matches!(
+                                state.info.phase,
+                                AttachmentPhase::Opening | AttachmentPhase::AwaitingFrame
+                            )),
+                    "{:?}",
+                    state.info
+                );
+                assert!(state.frames.len() <= 256);
+                assert!(state.cache_bytes <= 8 * 1024 * 1024);
+                if state
+                    .frames
+                    .back()
+                    .is_some_and(|cached| cached.seq == sent.seq)
+                {
+                    assert_eq!(state.info.phase, AttachmentPhase::Ready);
+                    assert!(state.info.cache_valid);
+                    assert_eq!(state.frames.front().unwrap().seq, baseline);
+                    assert!(state.frames.front().unwrap().full);
+                    assert_eq!(state.frames.len() as u64, sent.seq - baseline + 1);
+                    assert_eq!(state.cache_bytes, chain_bytes);
+                    for (offset, cached) in state.frames.iter().enumerate() {
+                        assert_eq!(cached.seq, baseline + offset as u64);
+                        assert_eq!(cached.cursor, cached.seq);
+                        assert_eq!(cached.full, offset == 0);
+                        assert_eq!((cached.cols, cached.rows), (12, 3));
+                    }
+                    assert_eq!(
+                        STANDARD
+                            .decode(&state.frames.back().unwrap().data_base64)
+                            .unwrap(),
+                        sent.bytes
+                    );
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{:?}", state.info);
+                drop(state);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Periodic inventory refresh may legitimately publish metadata over
+            // this long run. The short same-geometry test isolates that contract.
+            let changes = manager.take_changes();
+            assert_eq!(changes.pending_frames, vec![target.clone()]);
+            if active_reader {
+                let page = manager.read(read(reader_cursor)).unwrap();
+                let ResponseResult::AttachmentRead {
+                    frames,
+                    next_cursor,
+                    reset_required,
+                    ..
+                } = page
+                else {
+                    panic!("expected attachment read");
+                };
+                assert_eq!(reset_required, tick > 0 && sent.full);
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frames[0].seq, sent.seq);
+                assert_eq!(next_cursor, Some(sent.seq));
+                let ResponseResult::AttachmentRead {
+                    frames: repeated_frames,
+                    next_cursor: repeated_cursor,
+                    reset_required: repeated_reset,
+                    ..
+                } = manager.read(read(reader_cursor)).unwrap()
+                else {
+                    panic!("expected attachment read");
+                };
+                // Inventory metadata may change between nondestructive reads.
+                assert_eq!(repeated_frames, frames);
+                assert_eq!(repeated_cursor, next_cursor);
+                assert_eq!(repeated_reset, reset_required);
+                reader_cursor = next_cursor;
+            }
+            if tick == total - 2 {
+                // Join just before the final rollover, not at its lone full
+                // frame. No earlier reads occur in the absent-reader variant.
+                assert!(!sent.full);
+                let mut replay = Terminal::new(12, 3, 0).unwrap();
+                let mut after = Some(1);
+                let mut expected_seq = baseline;
+                let mut pages = 0;
+                loop {
+                    let ResponseResult::AttachmentRead {
+                        frames,
+                        next_cursor,
+                        reset_required,
+                        ..
+                    } = manager.read(read(after)).unwrap()
+                    else {
+                        panic!("expected attachment read");
+                    };
+                    assert_eq!(reset_required, pages == 0);
+                    assert!(serde_json::to_vec(&frames).unwrap().len() <= 4 * 1024 * 1024);
+                    if frames.is_empty() {
+                        assert_eq!(next_cursor, after);
+                        break;
+                    }
+                    for cached in &frames {
+                        assert_eq!(cached.seq, expected_seq);
+                        assert_eq!(cached.cursor, expected_seq);
+                        assert_eq!(cached.full, expected_seq == baseline);
+                        replay.write(&STANDARD.decode(&cached.data_base64).unwrap());
+                        expected_seq += 1;
+                    }
+                    assert_eq!(next_cursor, Some(expected_seq - 1));
+                    assert!(next_cursor > after);
+                    after = next_cursor;
+                    pages += 1;
+                }
+                assert_eq!(expected_seq, sent.seq + 1);
+                assert_eq!(after, Some(sent.seq));
+                assert_eq!(pages, if byte_dominated { 2 } else { 1 });
+
+                let snapshot = |terminal: &Terminal| {
+                    let mut render = RenderState::new().unwrap();
+                    render.update(terminal).unwrap();
+                    let mut iterator = RowIterator::new().unwrap();
+                    let mut rows = render.populate_row_iterator(&mut iterator).unwrap();
+                    let mut row_cells = RowCells::new().unwrap();
+                    let mut result = Vec::new();
+                    while rows.next() {
+                        let mut cells = rows.populate_cells(&mut row_cells).unwrap();
+                        while cells.next() {
+                            let basic = cells.basic_data().unwrap();
+                            result.push((cells.grapheme_text().unwrap(), basic.style, basic.wide));
+                        }
+                    }
+                    (
+                        result,
+                        render.cursor_viewport().unwrap(),
+                        render.cursor_visible().unwrap(),
+                        render.cursor_blinking().unwrap(),
+                        render.cursor_visual_style().unwrap(),
+                    )
+                };
+                let mut oracle = Terminal::new(12, 3, 0).unwrap();
+                // Padding is only SGR resets; the semantic full encoding is an
+                // independent oracle for the actual producer full+diff chain.
+                oracle.write(
+                    &BlitEncoder::new()
+                        .encode(producer.last_frame().unwrap(), true)
+                        .bytes,
+                );
+                let expected = snapshot(&oracle);
+                assert_eq!(expected.0.len(), 36);
+                assert_eq!(expected.0[0].0, frame.cells[0].symbol);
+                assert_eq!(snapshot(&replay), expected);
+            }
+            // API reads do not drain or otherwise reduce the cache budget.
+            let state = lock(&manager.entries[0].shared);
+            assert_eq!(state.frames.len() as u64, sent.seq - baseline + 1);
+            assert_eq!(state.cache_bytes, chain_bytes);
+        }
+        assert!(full_count >= if byte_dominated { 3 } else { 9 });
+        // One more full rollover must reset even a reader that consumed every
+        // page at the late-reader checkpoint to the latest producer full.
+        let ResponseResult::AttachmentRead {
+            frames,
+            reset_required,
+            ..
+        } = manager.read(read(Some((total - 1) as u64))).unwrap()
+        else {
+            panic!("expected attachment read");
+        };
+        assert!(reset_required);
+        assert!(frames[0].full);
+        assert_eq!(frames[0].seq, baseline);
+        manager.close(&target).unwrap();
+        wait(&mut manager, &target, AttachmentPhase::Closed);
+        fixture.assert_reaped();
+        assert!(!fixture.root.join("resizes").exists());
+    }
+
+    #[test]
     fn overflow_requests_one_same_geometry_resize_and_recovers_full_chain() {
         let fixture = Fixture::new();
         let mut manager = manager();
@@ -1402,6 +1702,123 @@ mod processes {
             cols: 80,
             rows: 24,
         }
+    }
+
+    #[test]
+    fn default_binary_resolver_drives_actual_attachment_lifecycle_outside_remote_path() {
+        let fixture = Fixture::new();
+        let bin = fixture.root.join("remote-home/.local/bin");
+        let path = fixture.root.join("remote-path");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/env", path.join("env")).unwrap();
+        let peer = bin.join("kitsune");
+        std::fs::write(&peer, FAKE_SSH).unwrap();
+        std::fs::set_permissions(&peer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(fixture.root.join("execute-remote"), "").unwrap();
+        assert!(!path.join("kitsune").exists());
+
+        let mut manager = manager();
+        fixture.install(&mut manager);
+        let opened = manager.connect(connect_params("fixture")).unwrap();
+        let target = target(&opened);
+        let ready = wait(&mut manager, &target, AttachmentPhase::Ready);
+        assert_eq!(ready.binary, "kitsune");
+        assert_eq!(ready.expected_incarnation, "owner");
+        assert!(ready.cache_valid);
+        assert!(ready.last_cursor.is_some());
+        let first = manager.inventory(&target).unwrap();
+        assert_eq!(first.runtime.as_ref().unwrap().incarnation, "owner");
+        assert_eq!(manager.inventory(&target).unwrap().revision, first.revision);
+        manager.refresh(&target).unwrap();
+        until(&mut manager, |manager| {
+            let inventory = manager.inventory(&target).unwrap();
+            inventory.revision > first.revision && !inventory.refreshing
+        });
+        let operation = manager
+            .focus(AttachmentFocusParams {
+                target: target.clone(),
+                expected_incarnation: "owner".into(),
+                workspace_id: "w2".into(),
+            })
+            .unwrap();
+        until(&mut manager, |manager| {
+            manager.focus_status(&operation).unwrap().state == AttachmentFocusState::Succeeded
+                && manager
+                    .inventory(&target)
+                    .unwrap()
+                    .runtime
+                    .unwrap()
+                    .focused_workspace_id
+                    .as_deref()
+                    == Some("w2")
+        });
+        let cursor = manager.inspect(&target).unwrap().last_cursor;
+        manager
+            .write(AttachmentWriteParams {
+                attachment_id: target.attachment_id.clone(),
+                generation: target.generation,
+                data_base64: STANDARD.encode(b"fixture input"),
+            })
+            .unwrap();
+        until(&mut manager, |manager| {
+            manager.inspect(&target).unwrap().last_cursor != cursor
+        });
+        assert_eq!(
+            manager.close(&target).unwrap().phase,
+            AttachmentPhase::Closing
+        );
+        let closed = wait(&mut manager, &target, AttachmentPhase::Closed);
+        assert!(!closed.cache_valid);
+        assert!(manager.entries[0].worker.is_none());
+        assert!(manager.entries[0].control.is_none());
+        fixture.assert_reaped();
+
+        let calls: Vec<Vec<String>> = std::fs::read_to_string(fixture.root.join("resolved-args"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(calls.iter().all(|args| args[0] == "--session=remote"));
+        assert!(
+            calls
+                .iter()
+                .filter(|args| args[1..] == ["api", "describe"])
+                .count()
+                >= 3
+        );
+        let focus: Vec<_> = calls
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == "focus-workspace"))
+            .collect();
+        assert_eq!(focus.len(), 1);
+        assert_eq!(
+            focus[0].as_slice(),
+            [
+                "--session=remote",
+                "api",
+                "focus-workspace",
+                "--expected-incarnation=owner",
+                "--",
+                "w2",
+            ]
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|args| args[1] == "client-bridge")
+                .count(),
+            1
+        );
+        let records: Vec<serde_json::Value> =
+            std::fs::read_to_string(fixture.root.join("input-records"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        assert!(records.iter().any(|record| {
+            record["type"] == "input" && record["data_base64"] == STANDARD.encode(b"fixture input")
+        }));
     }
 
     #[test]
@@ -2017,11 +2434,29 @@ mod processes {
     }
 
     const FAKE_SSH: &str = r#"#!/usr/bin/env python3
-import base64, json, os, shlex, sys, time
+import base64, json, os, select, shlex, sys, time
 root = os.path.dirname(__file__)
+root = os.environ.get('ATTACHMENT_FIXTURE_ROOT', root)
 open(os.path.join(root, 'pid-' + str(os.getpid())), 'w').close()
-args = shlex.split(sys.argv[-1])
-mode = sys.argv[-2]
+if os.path.exists(os.path.join(root, 'execute-remote')):
+    if os.path.basename(__file__) != 'kitsune':
+        # Replace SSH with the actual remote shell command, preserving its PID
+        # and streams so the existing Manager cleanup owns the whole lifecycle.
+        path = os.path.join(root, 'remote-path')
+        try:
+            os.symlink(sys.executable, os.path.join(path, 'python3'))
+        except FileExistsError:
+            pass
+        env = dict(os.environ, HOME=os.path.join(root, 'remote-home'), PATH=path,
+                   ATTACHMENT_FIXTURE_ROOT=root)
+        os.execve('/bin/sh', ['sh', '-c', sys.argv[-1]], env)
+    args = sys.argv[1:]
+    mode = 'fixture'
+    with open(os.path.join(root, 'resolved-args'), 'a') as calls:
+        calls.write(json.dumps(args) + '\n')
+else:
+    args = shlex.split(sys.argv[-1])
+    mode = sys.argv[-2]
 kind = 'bridge' if 'client-bridge' in args else ('focus' if 'focus-workspace' in args else 'describe')
 with open(os.path.join(root, 'calls'), 'a') as calls:
     calls.write(kind + ' ' + mode + '\n')
@@ -2087,7 +2522,8 @@ def frame(full):
     global seq
     emit('frame', seq=seq, cols=cols, rows=rows, full=full, data_base64=base64.b64encode(b'\x1b[2Jfixture').decode())
     seq += 1
-frame(True)
+if mode != 'producer':
+    frame(True)
 resize_race_initial = None
 if mode in ('release-partial', 'focus-partial'):
     first = sys.stdin.read(1)
@@ -2114,7 +2550,26 @@ if mode == 'malformed':
 if mode in ('resync', 'resync-loop'):
     for _ in range(260):
         frame(False)
-for line in sys.stdin:
+def incoming():
+    if mode != 'producer':
+        yield from sys.stdin
+        return
+    # One mailbox record per Rust-side acceptance barrier. Keep servicing
+    # heartbeat/detach on the existing protocol path while awaiting records.
+    while True:
+        path = os.path.join(root, 'next-record')
+        if os.path.exists(path):
+            with open(path, 'rb') as record:
+                data = record.read()
+            os.unlink(path)
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+        if select.select([sys.stdin], [], [], 0.001)[0]:
+            line = sys.stdin.readline()
+            if not line:
+                return
+            yield line
+for line in incoming():
     message = json.loads(first + line)
     first = ''
     with open(os.path.join(root, 'input-records'), 'a') as records:
@@ -2133,6 +2588,8 @@ for line in sys.stdin:
         requested_cols, requested_rows = message['cols'], message['rows']
         with open(os.path.join(root, 'resizes'), 'a') as record:
             record.write(str(requested_cols) + 'x' + str(requested_rows) + '\n')
+        if mode == 'producer':
+            raise SystemExit('producer must not need recovery resize')
         if mode == 'resize-race' and resize_race_initial is None:
             resize_race_initial = (requested_cols, requested_rows)
             for _ in range(260):

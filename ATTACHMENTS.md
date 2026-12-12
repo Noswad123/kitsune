@@ -54,9 +54,21 @@ kitsune --session <local-session> attachment open <target> \
   --binary <remote-program> --cols 100 --rows 30
 ```
 
-`--binary` defaults to `kitsune`. It is one remote executable, not a shell
-fragment; there is no tilde expansion or automatic remote installation. Local
-`--session` and `--remote-session` are deliberately different options.
+`--binary` defaults to `kitsune`. For that exact default, each remote command
+searches the remote noninteractive `PATH`, then known installation locations:
+`$HOME/.local/bin`, Linuxbrew/Homebrew prefixes, and user/system Nix profiles.
+The Connect dialog uses the same discovery, so ordinary installations do not
+require an absolute binary path even when SSH's `PATH` differs from an interactive
+shell. Discovery does not initialize a login shell, install anything, start a
+server, or require the local and remote build versions to match.
+
+Any other `--binary` value is one literal remote executable, not a shell fragment;
+there is no tilde or variable expansion and no fallback from an explicit override.
+Discovery selects one executable and never tries another after executing it,
+including after an error or uncertain focus result. The default is resolved for
+each command rather than pinned to a pathname; use an explicit absolute path when
+multiple installations require a fixed choice. Local `--session` and
+`--remote-session` are deliberately different options.
 
 Use returned IDs/generations rather than constructing aliases:
 
@@ -209,10 +221,24 @@ successors. Reads are nondestructive. A stale cursor explicitly requires reset a
 replay from the retained full baseline. Pagination never splits a frame: use
 `--max-bytes` if the next complete frame does not fit the requested budget.
 
+The producer renews Terminal-ANSI replay chains before another diff would exceed
+128 queued frames or 4 MiB of final ANSI payload, including the full baseline and
+inserted graphics bytes. Accounting advances only after successful enqueue. The
+next changed semantic frame is emitted as one full replacement; unchanged
+screens generate no periodic traffic. Ordinary incremental rendering continues
+between full frames, and renewal does not clear the screen.
+
+A same-geometry full frame atomically replaces retained history without leaving
+Ready or closing input admission. Delayed readers honestly reset to the newer
+baseline. This policy must run in the remote producer server; updating only the
+receiver does not repair older producers. Independent image reconstruction is
+not implied by full text/style/link/cursor replay or graphics-byte accounting.
+
 Overflow invalidates the chain and requests one full repaint using the latest
 accepted geometry. Input stays disabled during recovery. Recovery times out
 rather than looping forever. Intermediate resize requests may coalesce; inspect
-reports requested and observed geometry separately.
+reports requested and observed geometry separately. This remains the fallback for
+older/broken producers and genuine replay loss, not normal chain renewal.
 
 Recovery currently uses the existing same-size resize behavior, which promotes
 the remote client and repaints peers. It is not a side-effect-free refresh. Full
@@ -222,6 +248,11 @@ Accepted geometry does not guarantee that every possible screen fits the frame
 limit. An oversized embedded render terminates only that presentation client with
 `embedded_frame_too_large` rather than silently retaining stale pixels. The
 server, shared workspaces, processes, and ordinary clients remain intact.
+Proactive full frames follow the same size-limit policy; a screen built from
+legal diffs is not guaranteed to fit a later full repaint.
+Ordinary non-embedded clients retain their existing oversized-frame skip policy:
+if a required renewal is too large, they keep the last accepted frame until a
+full frame fits again. Small subsequent diffs do not bypass the pending renewal.
 
 ## Resource and lifecycle bounds
 
@@ -231,6 +262,7 @@ server, shared workspaces, processes, and ordinary clients remain intact.
 | Decoded input per call | 64 KiB |
 | Pending decoded input / messages per attachment | 256 KiB / 128, including partial records |
 | Decoded terminal frame | 2 MiB |
+| Producer ANSI replay-chain renewal target | 4 MiB / 128 queued frames, including baseline |
 | Retained decoded replay chain / frames | 8 MiB / 256 |
 | Serialized complete-frame read budget | 1 KiB–4 MiB, plus at most 16 KiB metadata; API envelope/request ID is extra |
 | Retained SSH stderr | 64 KiB |
