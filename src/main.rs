@@ -344,7 +344,8 @@ const DEFAULT_CONFIG: &str = r##"# kitsune configuration
 # [ui.sidebar.spaces]
 # Blank rows between space entries. Set to 1 to restore the previous spacing.
 # row_gap = 0
-# rows = [["state_icon", "workspace"], ["branch", "git_status"]]
+# rows = [["state_icon", "workspace"], ["git_status"]]
+# Add a "branch" token explicitly if you want branch names alongside workspace names.
 
 # Accent color for highlights, borders, and navigation UI.
 # Accepts: hex (#89b4fa), named colors (cyan, blue, magenta), or rgb(r,g,b)

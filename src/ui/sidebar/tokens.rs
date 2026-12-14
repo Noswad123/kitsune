@@ -297,8 +297,69 @@ mod tests {
     }
 
     #[test]
-    fn grouped_children_suppress_all_builtin_git_details() {
+    fn default_workspace_rows_hide_branch_names_but_keep_nonempty_git_status() {
         let config = SpacesSidebarConfig::default();
+        for (ahead_behind, expected_detail) in [
+            (None, None),
+            (Some((0, 0)), None),
+            (Some((2, 1)), Some((2, 1))),
+        ] {
+            let rows = space_rows(
+                &config,
+                SpaceTokenContext {
+                    workspace: "workspace-name",
+                    branch: Some("feature/not-a-workspace-name"),
+                    state_text: "unknown",
+                    ahead_behind,
+                    tokens: &std::collections::HashMap::new(),
+                    suppress_git_details: false,
+                },
+            );
+            let mut expected = vec![vec![
+                ResolvedToken::unstyled(ResolvedTokenKind::StateIcon),
+                ResolvedToken::unstyled(ResolvedTokenKind::Workspace("workspace-name".into())),
+            ]];
+            if let Some((ahead, behind)) = expected_detail {
+                expected.push(vec![ResolvedToken::unstyled(
+                    ResolvedTokenKind::GitStatus { ahead, behind },
+                )]);
+            }
+            assert_eq!(rows, expected);
+        }
+    }
+
+    #[test]
+    fn grouped_children_suppress_all_builtin_git_details() {
+        // Branch remains a supported opt-in token even though it is no longer
+        // part of the default layout. Exercise suppression of both git tokens.
+        let config = SpacesSidebarConfig {
+            rows: vec![
+                vec![SpaceSidebarToken::StateIcon, SpaceSidebarToken::Workspace],
+                vec![SpaceSidebarToken::Branch, SpaceSidebarToken::GitStatus],
+            ],
+            ..Default::default()
+        };
+        let explicit = space_rows(
+            &config,
+            SpaceTokenContext {
+                workspace: "feature",
+                branch: Some("worktree/feature"),
+                state_text: "idle",
+                ahead_behind: Some((2, 1)),
+                tokens: &std::collections::HashMap::new(),
+                suppress_git_details: false,
+            },
+        );
+        assert_eq!(
+            explicit[1],
+            vec![
+                ResolvedToken::unstyled(ResolvedTokenKind::Branch("worktree/feature".into())),
+                ResolvedToken::unstyled(ResolvedTokenKind::GitStatus {
+                    ahead: 2,
+                    behind: 1
+                }),
+            ]
+        );
 
         assert_eq!(
             space_rows(

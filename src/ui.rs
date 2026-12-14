@@ -1136,7 +1136,9 @@ mod tests {
 
         assert!(line1.starts_with(" · one"));
         assert!(!line1.contains("1 one"));
-        assert_eq!(line2, "   main");
+        assert_eq!(card.height, 1);
+        assert!(line2.is_empty());
+        assert_eq!(app.workspaces[0].branch().as_deref(), Some("main"));
 
         std::fs::remove_dir_all(repo).ok();
     }

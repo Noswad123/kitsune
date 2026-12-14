@@ -415,6 +415,16 @@ impl App {
             return;
         }
         let previous = self.state.managed_view.presentation.content.clone();
+        if let SelectedContent::Managed(selected) = &content {
+            if self
+                .state
+                .machine_presentation
+                .expanded
+                .insert(selected.runtime.clone())
+            {
+                self.request_repaint();
+            }
+        }
         if previous == content && self.state.managed_view.presentation.pending_focus.is_none() {
             return;
         }

@@ -122,6 +122,90 @@ fn remote_pane_intent(app: &App) -> super::super::state::NavigatorTarget {
 }
 
 #[test]
+fn explicit_remote_selection_reveals_names_but_refresh_respects_manual_folding() {
+    let mut app = app_from_state(AppState::test_with_adversarial_identity_state());
+    app.project_managed_client(1, &ClientPresentation::default(), false);
+    app.state.mode = Mode::Terminal;
+    let mut entry = navigator_catalog("megatron", "remote", true);
+    let runtime = entry.inventory.as_mut().unwrap().runtime.as_mut().unwrap();
+    runtime.workspaces[0].label = "remote-name".into();
+    let selected = ManagedAttachmentTarget {
+        target: target(&entry.info),
+        runtime: runtime_id(
+            &entry.info,
+            entry.inventory.as_ref().unwrap().runtime.as_ref().unwrap(),
+        ),
+    };
+    app.state.managed_view.catalog = vec![entry, navigator_catalog("other", "other", true)];
+    app.prepare_managed_view(false);
+    assert!(app.state.machine_presentation.expanded.is_empty());
+
+    app.select_content(2, SelectedContent::Managed(selected.clone()));
+    assert!(app.state.machine_presentation.expanded.is_empty());
+    app.state.embedded_app = true;
+    app.select_content(1, SelectedContent::Managed(selected.clone()));
+    assert!(app.state.machine_presentation.expanded.is_empty());
+    app.state.embedded_app = false;
+
+    app.select_content(1, SelectedContent::Managed(selected.clone()));
+    assert_eq!(app.state.machine_presentation.expanded.len(), 1);
+    assert!(app
+        .state
+        .machine_presentation
+        .expanded
+        .contains(&selected.runtime));
+    let text = |buffer: Buffer| {
+        buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    };
+    assert!(text(draw(&mut app, 120, 40)).contains("remote-name"));
+
+    app.state
+        .machine_presentation
+        .expanded
+        .remove(&selected.runtime);
+    assert!(!text(draw(&mut app, 120, 40)).contains("remote-name"));
+    assert!(!app
+        .state
+        .machine_presentation
+        .expanded
+        .contains(&selected.runtime));
+
+    let displayed = DisplayedManaged {
+        selected: selected.clone(),
+        rect: Rect::new(26, 0, 94, 40),
+        geometry: Some(AttachmentGeometry { cols: 94, rows: 40 }),
+        sequence: app.state.managed_view.presentation.selection_sequence,
+    };
+    app.state.managed_view.presentation.displayed = Some(displayed.clone());
+    let sequence = app.state.managed_view.presentation.selection_sequence;
+    let focus = app.state.current_pane_focus_target();
+    app.full_redraw_pending = false;
+    app.select_content(1, SelectedContent::Managed(selected.clone()));
+    assert!(app.full_redraw_pending);
+    assert_eq!(
+        app.state.managed_view.presentation.selection_sequence,
+        sequence
+    );
+    assert_eq!(
+        app.state.managed_view.presentation.displayed,
+        Some(displayed)
+    );
+    assert_eq!(app.state.current_pane_focus_target(), focus);
+    assert_eq!(app.state.machine_presentation.expanded.len(), 1);
+    assert!(app
+        .state
+        .machine_presentation
+        .expanded
+        .contains(&selected.runtime));
+    assert!(text(draw(&mut app, 120, 40)).contains("remote-name"));
+    app.state.assert_invariants_for_test();
+}
+
+#[test]
 fn navigator_remote_fences_reject_reconnect_replacement_and_moved_ancestry() {
     let mut app = app_from_state(AppState::test_with_adversarial_identity_state());
     app.state.managed_view.catalog = vec![navigator_catalog("host", "attachment", true)];

@@ -205,6 +205,9 @@ and isolated terminal parsing are client presentation state, not remote runtime
 identity. Remote workspace selection requests shared remote focus; it is not a
 private remote workspace view. The connect dialog collects host, remote session,
 and binary and uses asynchronous manager connect.
+An explicit remote selection reveals that machine's workspace rows, including
+reselecting the current destination. Manual folding remains effective through
+rendering and inventory refresh until another explicit selection.
 
 Runtime metadata/lifecycle changes publish independently of local PTY dirtiness
 and cached-frame availability. They schedule a full presentation refresh even

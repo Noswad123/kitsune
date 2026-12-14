@@ -1202,6 +1202,26 @@ fn normal_pty_client_selects_two_real_runtimes_and_preserves_outer_input_ownersh
             );
         }
 
+        // A picker selection must reveal workspace names even when the user
+        // previously folded both remote machine sections.
+        for (header, workspace) in [
+            ("fixture-remote / r", "r-space-1"),
+            ("fixture-second / s", "s-space-1"),
+        ] {
+            let display = fixture.display.as_mut().unwrap();
+            let rows = display.wait(deadline, "expanded machine before folding", |rows| {
+                rows.iter()
+                    .any(|row| sidebar(row).contains(header) && sidebar(row).contains('▾'))
+                    && rows.iter().any(|row| sidebar(row).contains(workspace))
+            });
+            display.click_row(&rows, header);
+            display.wait(deadline, "remote machine manually folded", |rows| {
+                rows.iter()
+                    .any(|row| sidebar(row).contains(header) && sidebar(row).contains('▸'))
+                    && !rows.iter().any(|row| sidebar(row).contains(workspace))
+            });
+        }
+
         // Use the configured outer goto directly from managed content, with no
         // control escape. Return Native through a pane, then restore s-space-2.
         for (index, role, number) in [(1, 'r', 1), (0, 'l', 1), (2, 's', 2)] {
@@ -1262,6 +1282,9 @@ fn normal_pty_client_selects_two_real_runtimes_and_preserves_outer_input_ownersh
                             })
                     } else {
                         remote_pixels(rows, role, number)
+                            && rows
+                                .iter()
+                                .any(|row| sidebar(row).contains(&format!("{role}-space-{number}")))
                     }
             });
             fixture.poll(
