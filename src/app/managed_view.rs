@@ -30,6 +30,7 @@ pub(crate) struct PendingFocus {
     pub operation: AttachmentOperationRef,
     pub selected: ManagedAttachmentTarget,
     pub sequence: u64,
+    pub focus: Option<RuntimeFocusTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +85,7 @@ pub(crate) struct DialogPresentation {
     help_query: String,
     help_search: bool,
     menu: super::state::MenuListState,
+    navigator: super::state::NavigatorState,
 }
 
 impl Default for DialogPresentation {
@@ -93,6 +95,7 @@ impl Default for DialogPresentation {
             help_query: String::new(),
             help_search: false,
             menu: super::state::MenuListState::new(0),
+            navigator: Default::default(),
         }
     }
 }
@@ -118,8 +121,11 @@ pub(crate) struct ManagedView {
     pub cursor: Option<crate::pane::TerminalCursorState>,
     pub computed: Option<DisplayedManaged>,
     pub request_focus: Option<WorkspaceIntent>,
+    pub request_navigate: Option<super::state::NavigatorTarget>,
     pub request_disconnect: bool,
     pub native_presentation: Option<NativePresentation>,
+    /// Shared Native presentation temporarily covered by a client-local Navigator.
+    pub native_navigator_base: Option<NativePresentation>,
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +156,7 @@ impl AppState {
             help_query: self.keybind_help.query.clone(),
             help_search: self.keybind_help.search_focused,
             menu: self.global_menu,
+            navigator: self.navigator.clone(),
         }
     }
 
@@ -158,6 +165,7 @@ impl AppState {
         self.keybind_help.query = saved.help_query;
         self.keybind_help.search_focused = saved.help_search;
         self.global_menu = saved.menu;
+        self.navigator = saved.navigator;
     }
 
     pub(crate) fn managed_active(&self) -> bool {
@@ -180,6 +188,29 @@ impl AppState {
 }
 
 impl App {
+    pub(crate) fn open_outer_navigator(&mut self, source: InputSourceId) {
+        if source != self.state.managed_view.source {
+            return;
+        }
+        self.cancel_managed_input_source(source);
+        self.release_input_source_headless(source);
+        let presentation = &mut self.state.managed_view.presentation;
+        presentation.selection_sequence = presentation.selection_sequence.wrapping_add(1);
+        presentation.pending_focus = None;
+        presentation.remote_press = None;
+        self.state.managed_view.request_focus = None;
+        self.state.managed_view.request_navigate = None;
+        if !self.state.managed_active() && self.state.mode != Mode::Navigator {
+            self.state.managed_view.native_navigator_base = Some(NativePresentation {
+                mode: self.state.mode,
+                dialogs: self.state.capture_dialog_presentation(),
+            });
+        }
+        self.state.open_navigator_from(&self.terminal_runtimes);
+        self.state.navigator.app_owned = true;
+        self.request_repaint();
+    }
+
     pub(crate) fn presentation_keyboard_report_all_requested(&self) -> bool {
         match self.managed_input_context(self.state.managed_view.source) {
             Some(context) => context.modes.kitty_report_all,
@@ -224,11 +255,19 @@ impl App {
 
     pub(crate) fn capture_managed_client(&self) -> ClientPresentation {
         let mut presentation = self.state.managed_view.presentation.clone();
-        if self.state.managed_active() {
-            presentation.outer_mode = Some(self.state.mode);
-            presentation.dialogs = self.state.capture_dialog_presentation();
-        }
+        presentation.outer_mode = Some(self.state.mode);
+        presentation.dialogs = self.state.capture_dialog_presentation();
         presentation
+    }
+
+    fn restore_native_navigator_base(&mut self) {
+        if let Some(base) = self.state.managed_view.native_navigator_base.take() {
+            // Cancel/accept has already committed a new mode; do not resurrect its old modal.
+            if !self.state.managed_active() && self.state.mode == Mode::Navigator {
+                self.state.mode = base.mode;
+                self.state.restore_dialog_presentation(base.dialogs);
+            }
+        }
     }
 
     pub(crate) fn project_managed_client(
@@ -237,6 +276,7 @@ impl App {
         presentation: &ClientPresentation,
         embedded: bool,
     ) {
+        self.restore_native_navigator_base();
         let previous = self.state.managed_active();
         let next = !embedded && matches!(presentation.content, SelectedContent::Managed(_));
         if !previous && next {
@@ -256,6 +296,25 @@ impl App {
                 self.state.restore_dialog_presentation(native.dialogs);
             } else if let Some(mode) = self.state.managed_view.presentation.native_mode {
                 self.state.mode = mode;
+            }
+        }
+        if !next && !embedded {
+            if presentation.outer_mode == Some(Mode::Navigator) {
+                self.state.managed_view.native_navigator_base = Some(NativePresentation {
+                    mode: self.state.mode,
+                    dialogs: self.state.capture_dialog_presentation(),
+                });
+                self.state.mode = Mode::Navigator;
+                self.state
+                    .restore_dialog_presentation(presentation.dialogs.clone());
+            } else {
+                self.state.navigator = presentation.dialogs.navigator.clone();
+            }
+        }
+        if embedded {
+            self.state.navigator = Default::default();
+            if self.state.mode == Mode::Navigator {
+                self.state.mode = Mode::Terminal;
             }
         }
         self.state.managed_view.presentation = if embedded {
@@ -320,6 +379,8 @@ impl App {
                         && info.is_some_and(|info| info.observed_geometry == frame.geometry)
                 })
                 && presentation.pending_focus.is_none()
+                && presentation.connect_dialog.is_none()
+                && matches!(self.state.mode, Mode::Terminal | Mode::Navigate)
                 && self.state.view.layout == super::state::ViewLayout::Desktop,
             outer_control: presentation.outer_control,
             outer_dialog_active: presentation.connect_dialog.is_some()
@@ -359,6 +420,7 @@ impl App {
         }
         self.cancel_managed_input_source(source);
         self.release_input_source_headless(source);
+        self.restore_native_navigator_base();
         if previous == SelectedContent::Native && content != SelectedContent::Native {
             self.state.managed_view.native_presentation = Some(NativePresentation {
                 mode: self.state.mode,
@@ -705,6 +767,7 @@ impl App {
         }
         if self.state.embedded_app {
             self.state.managed_view.request_focus = None;
+            self.state.managed_view.request_navigate = None;
             self.state.managed_view.request_disconnect = false;
             return;
         }
@@ -718,6 +781,10 @@ impl App {
                     self.managed_notice(source, &error.message);
                 }
             }
+        }
+        if let Some(intent) = self.state.managed_view.request_navigate.take() {
+            self.process_navigator_intent(source, intent);
+            return;
         }
         let Some(intent) = self.state.managed_view.request_focus.take() else {
             return;
@@ -778,6 +845,92 @@ impl App {
                     operation,
                     selected,
                     sequence: presentation.selection_sequence,
+                    focus: None,
+                });
+            }
+            Err(error) => self.managed_notice(source, &error.message),
+        }
+    }
+
+    fn process_navigator_intent(
+        &mut self,
+        source: InputSourceId,
+        intent: super::state::NavigatorTarget,
+    ) {
+        use super::state::NavigatorTarget;
+        let NavigatorTarget::Remote {
+            attachment,
+            incarnation,
+            focus,
+            legacy,
+        } = &intent
+        else {
+            let Some(resolved) = self
+                .state
+                .resolve_navigator_local_target(&intent, &self.terminal_runtimes)
+            else {
+                self.managed_notice(
+                    source,
+                    "Navigator target changed; close and reopen to refresh",
+                );
+                return;
+            };
+            // Resolve before restoring Native presentation, which replaces dialog state.
+            self.select_content(source, SelectedContent::Native);
+            self.state.focus_navigator_target(resolved);
+            return;
+        };
+        if self.state.view.layout != super::state::ViewLayout::Desktop {
+            self.managed_notice(source, "Managed content requires a desktop-width client");
+            return;
+        }
+        let Some(entry) = valid_navigator_remote(&self.state.managed_view.catalog, &intent) else {
+            self.managed_notice(
+                source,
+                "Navigator target changed; close and reopen to refresh",
+            );
+            return;
+        };
+        let Some(runtime) = entry
+            .inventory
+            .as_ref()
+            .and_then(|inventory| inventory.runtime.as_ref())
+        else {
+            return;
+        };
+        let selected = ManagedAttachmentTarget {
+            target: attachment.clone(),
+            runtime: runtime_id(&entry.info, runtime),
+        };
+        let operation = if *legacy {
+            let RuntimeFocusTarget::Workspace { workspace_id } = focus else {
+                return;
+            };
+            self.attachments.focus(AttachmentFocusParams {
+                target: attachment.clone(),
+                expected_incarnation: incarnation.clone(),
+                workspace_id: workspace_id.clone(),
+            })
+        } else {
+            self.attachments.focus_target(AttachmentFocusTargetParams {
+                target: attachment.clone(),
+                expected_incarnation: incarnation.clone(),
+                focus: focus.clone(),
+            })
+        };
+        match operation {
+            Ok(operation) => {
+                self.cancel_managed_input_source(source);
+                self.release_input_source_headless(source);
+                self.state.mode = Mode::Terminal;
+                let presentation = &mut self.state.managed_view.presentation;
+                presentation.selection_sequence = presentation.selection_sequence.wrapping_add(1);
+                presentation.displayed = None;
+                presentation.pending_focus = Some(PendingFocus {
+                    operation,
+                    selected,
+                    sequence: presentation.selection_sequence,
+                    focus: (!*legacy).then(|| focus.clone()),
                 });
             }
             Err(error) => self.managed_notice(source, &error.message),
@@ -825,10 +978,21 @@ impl App {
             }
         }
         if let Some(pending) = self.state.managed_view.presentation.pending_focus.clone() {
-            let status = self.attachments.focus_status(&pending.operation);
+            let status = if let Some(focus) = &pending.focus {
+                self.attachments.focus_target_status(&pending.operation).map(|status| {
+                    let exact = status.focus == *focus
+                        && status.operation == pending.operation
+                        && matches!(&pending.selected.runtime, RuntimeId::Remote { incarnation, .. } if *incarnation == status.expected_incarnation);
+                    (if exact { status.state } else { AttachmentFocusState::Failed }, status.error)
+                })
+            } else {
+                self.attachments
+                    .focus_status(&pending.operation)
+                    .map(|status| (status.state, status.error))
+            };
             if let Ok(status) = status {
                 if pending.sequence == self.state.managed_view.presentation.selection_sequence {
-                    match status.state {
+                    match status.0 {
                         AttachmentFocusState::Succeeded => {
                             self.select_content(source, SelectedContent::Managed(pending.selected))
                         }
@@ -837,7 +1001,7 @@ impl App {
                             self.managed_notice(
                                 source,
                                 status
-                                    .error
+                                    .1
                                     .as_ref()
                                     .map_or("Workspace selection was superseded", |error| {
                                         error.message.as_str()
@@ -1061,6 +1225,88 @@ impl App {
         terminal.cursor = Some(frame.cursor);
         Ok(())
     }
+}
+
+fn valid_navigator_remote<'a>(
+    catalog: &'a [CatalogEntry],
+    intent: &super::state::NavigatorTarget,
+) -> Option<&'a CatalogEntry> {
+    let super::state::NavigatorTarget::Remote {
+        attachment,
+        incarnation,
+        focus,
+        legacy,
+    } = intent
+    else {
+        return None;
+    };
+    if !focus.valid_tokens() {
+        return None;
+    }
+    let entry = catalog
+        .iter()
+        .find(|entry| target(&entry.info) == *attachment)?;
+    if entry.info.phase != AttachmentPhase::Ready {
+        return None;
+    }
+    let inventory = entry.inventory.as_ref().filter(|inventory| {
+        inventory.target == *attachment && !inventory.stale && inventory.error.is_none()
+    })?;
+    let runtime = inventory.runtime.as_ref()?;
+    if runtime.incarnation != *incarnation
+        || runtime
+            .attachment_control
+            .as_ref()
+            .is_none_or(|cap| cap.version != 1)
+        || runtime
+            .attachment_input_fence
+            .as_ref()
+            .is_none_or(|cap| cap.version != 1)
+        || !*legacy
+            && runtime
+                .runtime_navigation
+                .as_ref()
+                .is_none_or(|cap| cap.version != 1)
+    {
+        return None;
+    }
+    let workspace_id = match focus {
+        RuntimeFocusTarget::Workspace { workspace_id }
+        | RuntimeFocusTarget::Tab { workspace_id, .. }
+        | RuntimeFocusTarget::Pane { workspace_id, .. } => workspace_id,
+    };
+    let workspace = runtime
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.workspace_id == *workspace_id)?;
+    match focus {
+        RuntimeFocusTarget::Workspace { .. } => {}
+        RuntimeFocusTarget::Tab { tab_id, .. } => {
+            if *legacy || !workspace.tabs.iter().any(|tab| tab.tab_id == *tab_id) {
+                return None;
+            }
+        }
+        RuntimeFocusTarget::Pane {
+            tab_id,
+            pane_id,
+            terminal_id,
+            expected_runtime_generation,
+            ..
+        } => {
+            if *legacy {
+                return None;
+            }
+            let tab = workspace.tabs.iter().find(|tab| tab.tab_id == *tab_id)?;
+            if !tab.panes.iter().any(|pane| {
+                pane.pane_id == *pane_id
+                    && pane.terminal_id == *terminal_id
+                    && pane.runtime_generation.as_ref() == Some(expected_runtime_generation)
+            }) {
+                return None;
+            }
+        }
+    }
+    Some(entry)
 }
 
 fn target(info: &AttachmentInfo) -> AttachmentTarget {

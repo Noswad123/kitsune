@@ -148,9 +148,9 @@ not prove that an already delivered remote mutation was cancelled. This is not a
 universal bound on OS reaping or cleanup of deliberately daemonized descendants,
 remote execution, or unhandled termination signals.
 
-This slice provides discovery/control only. It does not add a remote attachment
-command, populate the machine sidebar from live inventories, or embed remote
-terminal content yet. Actual SSH host qualification remains outstanding.
+For managed SSH presentation, cached machine inventories and the outer navigator,
+see the [managed attachment contract](../../ATTACHMENTS.md). One-shot control
+does not itself attach to a remote terminal or prepare/upgrade its server.
 
 ## Runtime discovery and checked workspace focus
 
@@ -188,6 +188,21 @@ discovery after `runtime_incarnation_mismatch`; a deleted ID returns
 Both commands emit normal JSON envelopes and keep the local CLI/server protocol
 guard. They never start or replace a server.
 
+An optional `runtime_navigation: {"version":1}` descriptor adds nested tab/pane
+inventory and strict `runtime.focus`. For that capability, the CLI accepts:
+
+```sh
+kitsune --session <name> api focus-target --expected-incarnation <token> --target '<target-json>'
+```
+
+`target` has `kind: "workspace"`, `"tab"` or `"pane"` and exact `workspace_id`,
+plus `tab_id` for tabs/panes. A pane additionally requires `pane_id`, `terminal_id`
+and `expected_runtime_generation` from discovery. The new method rejects unknown
+fields and checks owner, ancestry and live terminal identity before mutation.
+The acknowledgement echoes the complete target. It never falls back to legacy
+workspace focus. An absent/unknown navigation capability retains workspace-only
+compatibility. See `kitsune api schema --json` for the exact request/response types.
+
 These request handlers do not bootstrap workspaces. Existing interactive-loop
 default-workspace housekeeping is unchanged; discovery is not a freeze of an
 already attached session's ordinary lifecycle. Runtime-control version 1 does not
@@ -207,10 +222,11 @@ Rows use runtime-qualified identities and shared geometry for rendering and inpu
 Clicks and drops revalidate the identities from the last successfully displayed
 frame instead of interpreting old coordinates against a changed inventory.
 
-Normal use currently populates only Local. Multiple remote machine inventories
-are exercised by synthetic presentation tests; live SSH discovery, connection
-management, remote workspace activation, and the outer-control chord are not
-implemented by this foundation.
+The managed attachment layer supplies connected remote sections and checked
+remote activation. The configured goto action opens an outer navigator of Local
+and connected SSH targets, even while viewing SSH content; no host discovery or
+implicit connection occurs. See the [managed attachment contract](../../ATTACHMENTS.md)
+for shortcut ownership, old-peer compatibility and input-fence requirements.
 
 ## Server Capabilities
 

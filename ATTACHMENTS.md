@@ -169,6 +169,21 @@ Timeout, mismatch, or an unknown focus outcome closes the attachment; focus is
 never automatically retried. Acknowledged focus success is not rewritten by a
 later inventory refresh failure.
 
+Peers advertising `runtime_navigation: {"version": 1}` additionally publish
+workspace/tab/pane hierarchy through `runtime.describe`. The strict `runtime.focus`
+method selects an exact workspace, tab, or pane; pane targets also carry the
+terminal ID and expected runtime generation. Wrong ancestry, moved/replaced
+terminals and owner changes reject before focus. The legacy workspace method is
+unchanged; unsupported navigation versions provide workspace-only compatibility.
+
+`attachment.focus_target` accepts `{target, expected_incarnation, focus}` and
+returns the existing operation reference. Its `target` is the attachment ID and
+generation; `focus` is the strict runtime target. Poll
+`attachment.focus_target_status` with that operation reference for the exact
+target and outcome. These operations share the same focus queue, input fence,
+freshness checks and no-retry policy as legacy `attachment.focus`. They do not
+introduce another SSH connection manager or a private TUI-only focus path.
+
 The remote server orders the fence after prior input events and performs checked
 release under one absolute two-second budget. Tracked PTY receipts confirm that
 all release bytes reached the physical PTY before the deadline, **not** that the
@@ -207,6 +222,28 @@ original bytes when writable and leaves outer control; Esc leaves without sendin
 the chord. Outer control permits only explicit safe outer actions, not hidden
 Native pane commands. Configuration requires one direct modified chord, not a
 prefix/range/plain-text binding; invalid configuration falls back to `ctrl+/`.
+
+The configured **goto** binding is a separate outer-owned exception: it opens
+one navigator containing Local and already-connected SSH workspaces, tabs and
+panes, without first entering outer controls. For example, `goto = "prefix+f"`
+reserves that sequence even while SSH content is selected; the shipped default
+remains `prefix+g`. Configured direct goto bindings work too. Other prefix actions
+are still forwarded to the remote instance with their original bytes.
+
+While recognizing prefix+goto, the prefix is held until the next meaningful
+input, without a chord timeout. A non-goto key forwards the held sequence in
+order to its original attachment; prefix-prefix forwards both literally. Paste
+does not trigger shortcuts. Blur, changed bindings or a changed selection cancel
+held speculative input rather than replaying it into another destination. An
+already open outer dialog keeps its own text/input handling.
+
+Navigator entries are captured on opening, labeled by machine/session and
+revalidated when accepted. Close and reopen to refresh the listing. Local
+selection returns to Native content; remote selection awaits checked focus
+before switching presentation. Cancel leaves the prior surface selected. Opening
+the navigator does not connect/reconnect hosts or create workspaces. Old peers
+show workspace-only navigation with an upgrade hint; pane navigation requires
+the capability on the remote producer as well as the local controller.
 
 Input routing checks the displayed selection/geometry and tracks key and pointer
 ownership across changes. Structured keyboard input without original bytes fails

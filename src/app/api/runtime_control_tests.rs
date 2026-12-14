@@ -44,6 +44,233 @@ fn inventory_state() -> AppState {
 }
 
 #[tokio::test]
+async fn checked_pane_focus_uses_owned_runtime_and_exact_ancestry_without_rejection_mutation() {
+    use crate::api::schema::{RuntimeFocusParams, RuntimeFocusTarget};
+    use crate::terminal::TerminalRuntime;
+
+    let mut app = app_from_state(inventory_state());
+    let pane = app.state.workspaces[1].tabs[0].root_pane;
+    let terminal = app.state.terminal_id_for_pane(1, pane).unwrap();
+    let (runtime, mut input) = TerminalRuntime::test_with_channel(80, 24);
+    let generation = runtime.runtime_generation().to_owned();
+    app.terminal_runtimes.insert(terminal.clone(), runtime);
+    let inventory = describe(&mut app);
+    assert_eq!(inventory["runtime_navigation"], json!({"version":1}));
+    let entry = &inventory["workspaces"][1]["tabs"][0]["panes"][0];
+    assert_eq!(entry["runtime_generation"], generation);
+    let target = RuntimeFocusTarget::Pane {
+        workspace_id: app.state.workspaces[1].id.clone(),
+        tab_id: app.public_tab_id(1, 0).unwrap(),
+        pane_id: app.public_pane_id(1, pane).unwrap(),
+        terminal_id: terminal.to_string(),
+        expected_runtime_generation: generation,
+    };
+    let owner = app.state.runtime_incarnation.clone();
+    for case in 0..7 {
+        let mut rejected = target.clone();
+        let mut expected_incarnation = owner.clone();
+        let RuntimeFocusTarget::Pane {
+            workspace_id,
+            tab_id,
+            pane_id,
+            terminal_id,
+            expected_runtime_generation,
+        } = &mut rejected
+        else {
+            unreachable!()
+        };
+        match case {
+            0 => expected_incarnation = "old-owner".into(),
+            1 => *workspace_id = app.state.workspaces[0].id.clone(),
+            2 => *tab_id = app.public_tab_id(0, 0).unwrap(),
+            3 => *pane_id = "focused".into(),
+            4 => *terminal_id = "focused".into(),
+            5 => *expected_runtime_generation = "stale-generation".into(),
+            _ => expected_runtime_generation.clear(),
+        }
+        let before = legacy_control_snapshot(&app);
+        let response = call(
+            &mut app,
+            Method::RuntimeFocus(RuntimeFocusParams {
+                expected_incarnation,
+                target: rejected,
+            }),
+        );
+        assert!(response.get("error").is_some(), "{case}: {response}");
+        assert_eq!(legacy_control_snapshot(&app), before);
+        app.state.assert_invariants_for_test();
+    }
+    // Reordering workspace positions does not change the accepted exact target.
+    app.state.workspaces.swap(0, 1);
+    app.state.active = Some(1);
+    app.state.selected = 1;
+    let response = call(
+        &mut app,
+        Method::RuntimeFocus(RuntimeFocusParams {
+            expected_incarnation: owner.clone(),
+            target: target.clone(),
+        }),
+    );
+    assert_eq!(
+        response["result"],
+        json!({"type":"runtime_focused", "incarnation":owner, "target":target})
+    );
+    assert_eq!(app.state.active, Some(0));
+    assert_eq!(app.state.workspaces[0].focused_pane_id(), Some(pane));
+    assert!(input.try_recv().is_err());
+    app.state.assert_invariants_for_test();
+
+    // Moving the same live terminal does not authorize focus at its new attachment.
+    let other_pane = app.state.workspaces[1].tabs[0].root_pane;
+    let other_terminal = app.state.terminal_id_for_pane(1, other_pane).unwrap();
+    app.state.workspaces[0].tabs[0]
+        .panes
+        .get_mut(&pane)
+        .unwrap()
+        .attached_terminal_id = other_terminal.clone();
+    app.state.workspaces[1].tabs[0]
+        .panes
+        .get_mut(&other_pane)
+        .unwrap()
+        .attached_terminal_id = terminal.clone();
+    let before = legacy_control_snapshot(&app);
+    assert_eq!(
+        call(
+            &mut app,
+            Method::RuntimeFocus(RuntimeFocusParams {
+                expected_incarnation: owner.clone(),
+                target: target.clone()
+            })
+        )["error"]["code"],
+        "runtime_target_mismatch"
+    );
+    assert_eq!(legacy_control_snapshot(&app), before);
+    app.state.workspaces[0].tabs[0]
+        .panes
+        .get_mut(&pane)
+        .unwrap()
+        .attached_terminal_id = terminal.clone();
+    app.state.workspaces[1].tabs[0]
+        .panes
+        .get_mut(&other_pane)
+        .unwrap()
+        .attached_terminal_id = other_terminal;
+    app.state.assert_invariants_for_test();
+
+    let (replacement, _input) = TerminalRuntime::test_with_channel(80, 24);
+    app.terminal_runtimes.insert(terminal.clone(), replacement);
+    let before = legacy_control_snapshot(&app);
+    assert_eq!(
+        call(
+            &mut app,
+            Method::RuntimeFocus(RuntimeFocusParams {
+                expected_incarnation: owner.clone(),
+                target: target.clone()
+            })
+        )["error"]["code"],
+        "runtime_generation_mismatch"
+    );
+    assert_eq!(legacy_control_snapshot(&app), before);
+    app.terminal_runtimes.remove(&terminal);
+    assert_eq!(
+        call(
+            &mut app,
+            Method::RuntimeFocus(RuntimeFocusParams {
+                expected_incarnation: owner,
+                target
+            })
+        )["error"]["code"],
+        "terminal_unavailable"
+    );
+    assert_eq!(legacy_control_snapshot(&app), before);
+    app.state.assert_invariants_for_test();
+}
+
+#[tokio::test]
+async fn checked_focus_rejections_never_bootstrap_empty_runtime() {
+    use crate::api::schema::{RuntimeFocusParams, RuntimeFocusTarget};
+    let mut app = app_from_state(AppState::test_new());
+    let owner = app.state.runtime_incarnation.clone();
+    for target in [
+        RuntimeFocusTarget::Workspace {
+            workspace_id: "missing".into(),
+        },
+        RuntimeFocusTarget::Tab {
+            workspace_id: "missing".into(),
+            tab_id: "missing".into(),
+        },
+    ] {
+        let response = call(
+            &mut app,
+            Method::RuntimeFocus(RuntimeFocusParams {
+                expected_incarnation: owner.clone(),
+                target,
+            }),
+        );
+        assert!(response.get("error").is_some());
+        assert!(app.state.workspaces.is_empty());
+        assert_eq!(app.terminal_runtimes.len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn checked_tab_focus_rejects_removed_and_ambiguous_identities_atomically() {
+    use crate::api::schema::{RuntimeFocusParams, RuntimeFocusTarget};
+
+    let mut app = app_from_state(inventory_state());
+    let workspace_id = app.state.workspaces[1].id.clone();
+    let tab_id = app.public_tab_id(1, 0).unwrap();
+    let owner = app.state.runtime_incarnation.clone();
+    let target = RuntimeFocusTarget::Tab {
+        workspace_id: workspace_id.clone(),
+        tab_id: tab_id.clone(),
+    };
+    let response = call(
+        &mut app,
+        Method::RuntimeFocus(RuntimeFocusParams {
+            expected_incarnation: owner.clone(),
+            target: target.clone(),
+        }),
+    );
+    assert_eq!(response["result"]["target"], json!(target));
+    app.state.assert_invariants_for_test();
+
+    let original = app.state.workspaces[0].id.clone();
+    app.state.workspaces[0].id = workspace_id;
+    let before = legacy_control_snapshot(&app);
+    assert_eq!(
+        call(
+            &mut app,
+            Method::RuntimeFocus(RuntimeFocusParams {
+                expected_incarnation: owner.clone(),
+                target: target.clone(),
+            })
+        )["error"]["code"],
+        "workspace_id_ambiguous"
+    );
+    assert_eq!(legacy_control_snapshot(&app), before);
+    app.state.workspaces[0].id = original;
+    app.state.assert_invariants_for_test();
+
+    let removed = app.state.workspaces.pop().unwrap();
+    app.state.active = Some(0);
+    app.state.selected = 0;
+    app.state.assert_invariants_for_test();
+    let before = legacy_control_snapshot(&app);
+    let response = call(
+        &mut app,
+        Method::RuntimeFocus(RuntimeFocusParams {
+            expected_incarnation: owner,
+            target,
+        }),
+    );
+    assert_eq!(response["error"]["code"], "workspace_not_found");
+    assert_eq!(legacy_control_snapshot(&app), before);
+    drop(removed);
+    app.state.assert_invariants_for_test();
+}
+
+#[tokio::test]
 async fn runtime_describe_is_stable_atomic_neutral_and_uses_captured_session() {
     let mut state = inventory_state();
     state.runtime_session = "captured-session".into();
@@ -70,15 +297,10 @@ async fn runtime_describe_is_stable_atomic_neutral_and_uses_captured_session() {
     {
         assert_eq!(entry["workspace_id"], ws.id);
         assert_eq!(entry["label"], ws.custom_name.as_deref().unwrap());
-        for forbidden in [
-            "agent_status",
-            "panes",
-            "tabs",
-            "terminal_contents",
-            "number",
-        ] {
+        for forbidden in ["agent_status", "panes", "terminal_contents", "number"] {
             assert!(entry.get(forbidden).is_none(), "{forbidden}");
         }
+        assert_eq!(entry["tabs"].as_array().unwrap().len(), ws.tabs.len());
     }
     assert_eq!(app.terminal_runtimes.len(), 0);
     assert!(app.event_hub.events_after(0).is_empty());

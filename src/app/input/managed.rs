@@ -9,11 +9,14 @@ use ratatui::layout::Rect;
 
 use crate::api::schema::{AttachmentGeometry, AttachmentTarget, AttachmentWriteParams};
 use crate::app::{App, InputSourceId};
+use crate::config::{normalize_key_combo, ActionKeybinds};
 use crate::input::TerminalKey;
-use crate::raw_input::RawInputEvent;
+use crate::raw_input::{RawInputEnvelope, RawInputEvent};
 
 const MAX_KEYS: usize = 512;
 const MAX_INPUT: usize = 65_536;
+const MAX_PREFIX_EVENTS: usize = 32;
+const MAX_PREFIX_BYTES: usize = 8_192;
 
 #[derive(Default)]
 pub(crate) struct ManagedInputState {
@@ -23,10 +26,22 @@ pub(crate) struct ManagedInputState {
 
 #[derive(Default)]
 struct Source {
+    prefix: Option<PrefixCandidate>,
     keys: HashMap<KeyCode, Option<AttachmentTarget>>,
     mouse: Vec<Pointer>,
     targets: Vec<AttachmentTarget>,
     exhausted: bool,
+}
+
+struct PrefixCandidate {
+    // None reserves goto while Native typing is blocked by a pending remote
+    // focus. Such candidates must never replay into either content surface.
+    target: Option<AttachmentTarget>,
+    selection_sequence: u64,
+    prefix: (KeyCode, KeyModifiers),
+    goto: ActionKeybinds,
+    events: Vec<RawInputEnvelope>,
+    bytes: usize,
 }
 
 #[derive(Clone)]
@@ -56,6 +71,7 @@ impl App {
             self.state.tab_press = None;
         }
         let targets = if let Some(owner) = self.managed_input.sources.get_mut(&source) {
+            owner.prefix = None;
             for target in owner.keys.values_mut() {
                 *target = None;
             }
@@ -126,6 +142,18 @@ impl App {
         event: &RawInputEvent,
         bytes: Option<&[u8]>,
     ) -> bool {
+        self.route_managed_input_inner(source, event, bytes, None)
+    }
+
+    // Replays use the ordinary write/ownership path, never the Native dispatcher
+    // or the shortcut recognizer. The target is checked again for every envelope.
+    fn route_managed_input_inner(
+        &mut self,
+        source: InputSourceId,
+        event: &RawInputEvent,
+        bytes: Option<&[u8]>,
+        replay_target: Option<&AttachmentTarget>,
+    ) -> bool {
         if matches!(
             event,
             RawInputEvent::HostDefaultColor { .. }
@@ -137,6 +165,21 @@ impl App {
         if matches!(event, RawInputEvent::OuterFocusLost) {
             self.cancel_managed_input_source(source);
             return false; // Native path retains host focus bookkeeping, not hidden pane focus.
+        }
+
+        if let Some(target) = replay_target {
+            if !self.managed_input_context(source).is_some_and(|context| {
+                context.target == *target && !context.outer_dialog_active && !context.outer_control
+            }) {
+                self.cancel_managed_input_source(source);
+                self.managed_notice(
+                    source,
+                    "Remote prefix replay cancelled; original content changed",
+                );
+                return true;
+            }
+        } else if self.recognize_managed_goto(source, event, bytes) {
+            return true;
         }
 
         // Resolve owners before consulting the currently selected view or dialog.
@@ -292,7 +335,8 @@ impl App {
         match event {
             RawInputEvent::Key(key) => {
                 let lifecycle = has_key_lifecycle(*key, bytes);
-                let chord = self.state.keybinds.is_outer_control(*key, bytes);
+                let chord =
+                    replay_target.is_none() && self.state.keybinds.is_outer_control(*key, bytes);
                 if key.kind != KeyEventKind::Press {
                     // No matching owned press: never invent a new remote key owner.
                     return true;
@@ -448,6 +492,178 @@ impl App {
             _ => false,
         }
     }
+
+    fn recognize_managed_goto(
+        &mut self,
+        source: InputSourceId,
+        event: &RawInputEvent,
+        bytes: Option<&[u8]>,
+    ) -> bool {
+        let context = self.managed_input_context(source);
+        let reservation = context
+            .as_ref()
+            .filter(|context| !context.outer_dialog_active && !context.outer_control)
+            .map(|context| (Some(context.target.clone()), context.selection_sequence))
+            .or_else(|| {
+                let presentation = &self.state.managed_view.presentation;
+                (!self.state.embedded_app
+                    && source == self.state.managed_view.source
+                    && presentation.content == crate::app::managed_view::SelectedContent::Native
+                    && presentation.pending_focus.is_some()
+                    && presentation.connect_dialog.is_none()
+                    && matches!(
+                        self.state.mode,
+                        crate::app::Mode::Terminal | crate::app::Mode::Navigate
+                    ))
+                .then_some((None, presentation.selection_sequence))
+            });
+        let candidate = self
+            .managed_input
+            .sources
+            .get_mut(&source)
+            .and_then(|owner| owner.prefix.take());
+        if let Some(mut candidate) = candidate {
+            let valid = reservation.as_ref().is_some_and(|(target, sequence)| {
+                *target == candidate.target && *sequence == candidate.selection_sequence
+            }) && candidate.prefix
+                == normalize_key_combo((self.state.prefix_code, self.state.prefix_mods))
+                && candidate.goto == self.state.keybinds.goto;
+            if !valid {
+                self.cancel_managed_input_source(source);
+            } else {
+                if let RawInputEvent::Key(key) = event {
+                    if key.kind != KeyEventKind::Press {
+                        let size = bytes.map_or(0, <[u8]>::len);
+                        if bytes.is_none()
+                            || candidate.events.len() >= MAX_PREFIX_EVENTS
+                            || candidate.bytes.saturating_add(size) > MAX_PREFIX_BYTES
+                        {
+                            self.cancel_managed_input_source(source);
+                            self.managed_notice(source, "Remote prefix buffer limit reached or original bytes unavailable; input cancelled");
+                        } else {
+                            candidate.bytes += size;
+                            candidate.events.push(RawInputEnvelope {
+                                event: event.clone(),
+                                bytes: bytes.map(<[u8]>::to_vec),
+                            });
+                            self.managed_input.sources.entry(source).or_default().prefix =
+                                Some(candidate);
+                        }
+                        return true;
+                    }
+                    // Prefix-prefix never starts another candidate, even if it
+                    // also matches goto. Managed input replays it literally.
+                    if !self.state.is_prefix_key(*key)
+                        && self.state.keybinds.goto.matches_prefix_key(*key)
+                        && bytes.is_some()
+                    {
+                        if self.suppress_managed_goto_key(source, *key, bytes) {
+                            self.open_outer_navigator(source);
+                        }
+                        return true;
+                    }
+                }
+                let Some(target) = candidate.target else {
+                    if let RawInputEvent::Key(key) = event {
+                        self.suppress_managed_goto_key(source, *key, bytes);
+                        return true;
+                    }
+                    // The Native pending-focus gate still owns paste; pointer
+                    // and host focus keep their existing routing.
+                    return false;
+                };
+                for envelope in candidate.events {
+                    self.route_managed_input_inner(
+                        source,
+                        &envelope.event,
+                        envelope.bytes.as_deref(),
+                        Some(&target),
+                    );
+                }
+                if !matches!(event, RawInputEvent::Key(_)) {
+                    // Paste, pointer and host focus retain their normal routing
+                    // after the speculative keyboard bytes have been resolved.
+                    return false;
+                }
+                // Include the disambiguating event in the bypass, so a second
+                // prefix or a direct goto cannot acquire a new local meaning.
+                return self.route_managed_input_inner(source, event, bytes, Some(&target));
+            }
+        }
+
+        let Some((target, selection_sequence)) = reservation else {
+            return false;
+        };
+        let RawInputEvent::Key(key) = event else {
+            return false;
+        };
+        if key.kind != KeyEventKind::Press || bytes.is_none() {
+            return false;
+        }
+        if self.state.keybinds.goto.matches_direct_key(*key) {
+            if self.suppress_managed_goto_key(source, *key, bytes) {
+                self.open_outer_navigator(source);
+            }
+            return true;
+        }
+        if !self.state.is_prefix_key(*key)
+            || !self
+                .state
+                .keybinds
+                .goto
+                .bindings
+                .iter()
+                .any(|binding| binding.trigger.is_prefix())
+        {
+            return false;
+        }
+        if !self.suppress_managed_goto_key(source, *key, bytes) {
+            return true;
+        }
+        if bytes.is_some_and(|bytes| bytes.len() > MAX_PREFIX_BYTES) {
+            self.cancel_managed_input_source(source);
+            self.managed_notice(
+                source,
+                "Remote prefix buffer limit reached; input cancelled",
+            );
+            return true;
+        }
+        self.managed_input.sources.entry(source).or_default().prefix = Some(PrefixCandidate {
+            target,
+            selection_sequence,
+            prefix: normalize_key_combo((self.state.prefix_code, self.state.prefix_mods)),
+            goto: self.state.keybinds.goto.clone(),
+            events: vec![RawInputEnvelope {
+                event: event.clone(),
+                bytes: bytes.map(<[u8]>::to_vec),
+            }],
+            bytes: bytes.map_or(0, <[u8]>::len),
+        });
+        true
+    }
+
+    fn suppress_managed_goto_key(
+        &mut self,
+        source: InputSourceId,
+        key: TerminalKey,
+        bytes: Option<&[u8]>,
+    ) -> bool {
+        let owner = self.managed_input.sources.entry(source).or_default();
+        if owner.exhausted || (!owner.keys.contains_key(&key.code) && owner.keys.len() >= MAX_KEYS)
+        {
+            owner.exhausted = true;
+            self.cancel_managed_input_source(source);
+            self.managed_notice(
+                source,
+                "Remote key ownership limit reached; input cancelled",
+            );
+            return false;
+        }
+        if has_key_lifecycle(key, bytes) {
+            owner.keys.insert(key.code, None);
+        }
+        true
+    }
 }
 
 // The embedded Kitsune consumes SGR input independently of its focused pane's
@@ -491,6 +707,8 @@ fn encode_mouse(mouse: MouseEvent, rect: Rect, geometry: AttachmentGeometry) -> 
 
 #[cfg(test)]
 mod tests {
+    mod goto;
+
     use super::*;
     use crate::app::managed_view::{ConnectDialog, ManagedAttachmentTarget, SelectedContent};
     use crate::ui::sidebar::machines::RuntimeId;
@@ -585,6 +803,8 @@ mod tests {
 
     #[cfg(unix)]
     mod writable_paste {
+        mod goto;
+
         use super::*;
         use crate::api::schema::AttachmentConnectParams;
         use crate::app::managed_view::DisplayedManaged;
@@ -658,50 +878,57 @@ mod tests {
             app.route_client_envelopes_from(SOURCE, events, false);
         }
 
+        fn connected(fixture: &Fixture) -> App {
+            let mut app = app_from_state(AppState::test_with_adversarial_identity_state());
+            app.attachments.set_ssh_program(fixture.0.join("fake-ssh"));
+            app.state.managed_view.source = SOURCE;
+            let info = app
+                .attachments
+                .connect(AttachmentConnectParams {
+                    target: "fixture".into(),
+                    session: "default".into(),
+                    binary: "kitsune".into(),
+                    cols: 80,
+                    rows: 24,
+                })
+                .unwrap();
+            until(&mut app, |app| {
+                app.state.managed_view.catalog.first().is_some_and(|entry| {
+                    entry.info.cache_valid
+                        && entry
+                            .inventory
+                            .as_ref()
+                            .is_some_and(|inventory| inventory.runtime.is_some())
+                })
+            });
+            let selected = ManagedAttachmentTarget {
+                target: AttachmentTarget {
+                    attachment_id: info.attachment_id,
+                    generation: info.generation,
+                },
+                runtime: RuntimeId::Remote {
+                    endpoint: "fixture".into(),
+                    session: "default".into(),
+                    incarnation: "paste-owner".into(),
+                },
+            };
+            app.select_content(SOURCE, SelectedContent::Managed(selected.clone()));
+            app.state.managed_view.presentation.displayed = Some(DisplayedManaged {
+                selected,
+                rect: Rect::new(20, 4, 80, 24),
+                geometry: Some(AttachmentGeometry { cols: 80, rows: 24 }),
+                sequence: app.state.managed_view.presentation.selection_sequence,
+            });
+            app.state.mode = Mode::Terminal;
+            assert!(app.managed_input_context(SOURCE).unwrap().writable);
+            app
+        }
+
         #[test]
         fn outer_control_consumes_paste_and_exit_restores_atomic_remote_paste() {
             for mode in [Mode::Terminal, Mode::Navigate] {
                 let fixture = Fixture::new();
-                let mut app = app_from_state(AppState::test_with_adversarial_identity_state());
-                app.attachments.set_ssh_program(fixture.0.join("fake-ssh"));
-                app.state.managed_view.source = SOURCE;
-                let info = app
-                    .attachments
-                    .connect(AttachmentConnectParams {
-                        target: "fixture".into(),
-                        session: "default".into(),
-                        binary: "kitsune".into(),
-                        cols: 80,
-                        rows: 24,
-                    })
-                    .unwrap();
-                until(&mut app, |app| {
-                    app.state.managed_view.catalog.first().is_some_and(|entry| {
-                        entry.info.cache_valid
-                            && entry
-                                .inventory
-                                .as_ref()
-                                .is_some_and(|inventory| inventory.runtime.is_some())
-                    })
-                });
-                let selected = ManagedAttachmentTarget {
-                    target: AttachmentTarget {
-                        attachment_id: info.attachment_id,
-                        generation: info.generation,
-                    },
-                    runtime: RuntimeId::Remote {
-                        endpoint: "fixture".into(),
-                        session: "default".into(),
-                        incarnation: "paste-owner".into(),
-                    },
-                };
-                app.select_content(SOURCE, SelectedContent::Managed(selected.clone()));
-                app.state.managed_view.presentation.displayed = Some(DisplayedManaged {
-                    selected,
-                    rect: Rect::new(20, 4, 80, 24),
-                    geometry: Some(AttachmentGeometry { cols: 80, rows: 24 }),
-                    sequence: app.state.managed_view.presentation.selection_sequence,
-                });
+                let mut app = connected(&fixture);
                 app.state.mode = mode;
                 assert!(app.managed_input_context(SOURCE).unwrap().writable);
                 route(&mut app, b"\x1f");

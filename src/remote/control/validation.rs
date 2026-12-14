@@ -125,7 +125,7 @@ pub(super) fn response(
         }
     };
     let bytes = if is_error { stderr } else { stdout };
-    let value = parse(bytes).map_err(|error| {
+    let mut value = parse(bytes).map_err(|error| {
         if is_error {
             ControlError::new(
                 error.code,
@@ -135,6 +135,30 @@ pub(super) fn response(
             error
         }
     })?;
+    // Unknown navigation contracts are workspace-only, including future hierarchy shapes.
+    if matches!(operation, ControlOperation::Describe) {
+        if let Some(runtime) = value
+            .get_mut("result")
+            .and_then(|result| result.get_mut("runtime"))
+        {
+            if runtime
+                .get("runtime_navigation")
+                .and_then(|cap| cap.get("version"))
+                .and_then(Value::as_u64)
+                != Some(1)
+            {
+                if let Some(workspaces) =
+                    runtime.get_mut("workspaces").and_then(Value::as_array_mut)
+                {
+                    for workspace in workspaces {
+                        if let Some(workspace) = workspace.as_object_mut() {
+                            workspace.remove("tabs");
+                        }
+                    }
+                }
+            }
+        }
+    }
     let root = value
         .as_object()
         .ok_or_else(|| invalid("response must be an object"))?;
@@ -214,6 +238,13 @@ pub(super) fn response(
             // The remote CLI checks its own server wire protocol. Outer build and
             // protocol numbers describe that runtime, not local wire compatibility.
             let mut ids = HashSet::new();
+            let navigation = description
+                .runtime_navigation
+                .as_ref()
+                .is_some_and(|cap| cap.version == 1);
+            let mut tab_ids = HashSet::new();
+            let mut pane_ids = HashSet::new();
+            let mut terminal_ids = HashSet::new();
             for workspace in &description.workspaces {
                 if !token(&workspace.workspace_id) || !ids.insert(workspace.workspace_id.as_str()) {
                     return Err(invalid(
@@ -227,6 +258,42 @@ pub(super) fn response(
                         .any(|(key, value)| !token(key) || value.len() > 4096)
                 {
                     return Err(invalid("workspace metadata tokens exceed contract bounds"));
+                }
+                if navigation {
+                    let raw = runtime["workspaces"].as_array().and_then(|workspaces| {
+                        workspaces.iter().find(|entry| {
+                            entry["workspace_id"].as_str() == Some(workspace.workspace_id.as_str())
+                        })
+                    });
+                    if raw
+                        .and_then(|entry| entry.get("tabs"))
+                        .and_then(Value::as_array)
+                        .is_none()
+                    {
+                        return Err(invalid("navigation v1 requires explicit tab arrays"));
+                    }
+                    for tab in &workspace.tabs {
+                        if !token(&tab.tab_id)
+                            || !tab_ids.insert(tab.tab_id.as_str())
+                            || tab_ids.len() > 4096
+                        {
+                            return Err(invalid("navigation tab IDs must be bounded and globally unique (4096 total)"));
+                        }
+                        for pane in &tab.panes {
+                            if !token(&pane.pane_id)
+                                || !pane_ids.insert(pane.pane_id.as_str())
+                                || !token(&pane.terminal_id)
+                                || !terminal_ids.insert(pane.terminal_id.as_str())
+                                || pane
+                                    .runtime_generation
+                                    .as_ref()
+                                    .is_some_and(|generation| !token(generation))
+                                || pane_ids.len() > 16384
+                            {
+                                return Err(invalid("navigation panes/terminals must be bounded and globally unique (16384 total)"));
+                            }
+                        }
+                    }
                 }
             }
             if let Some(focused) = &description.focused_workspace_id {
@@ -246,6 +313,21 @@ pub(super) fn response(
             {
                 return Err(invalid(
                     "focus acknowledgement does not match requested workspace and incarnation",
+                ));
+            }
+        }
+        ControlOperation::FocusTarget {
+            target,
+            expected_incarnation,
+        } => {
+            if result.len() != 3
+                || result.get("type").and_then(Value::as_str) != Some("runtime_focused")
+                || result.get("incarnation").and_then(Value::as_str)
+                    != Some(expected_incarnation.as_str())
+                || result.get("target") != Some(&serde_json::json!(target))
+            {
+                return Err(invalid(
+                    "focus acknowledgement must exactly match requested owner and target",
                 ));
             }
         }

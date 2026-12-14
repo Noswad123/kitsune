@@ -62,11 +62,20 @@ fn render_search(
         (app.navigator_rows_from(terminal_runtimes).len(), "agents")
     } else {
         (
-            app.workspaces
-                .iter()
-                .flat_map(|workspace| workspace.tabs.iter())
-                .map(|tab| tab.panes.len())
-                .sum::<usize>(),
+            app.navigator.snapshot.as_ref().map_or_else(
+                || {
+                    app.workspaces
+                        .iter()
+                        .flat_map(|workspace| workspace.tabs.iter())
+                        .map(|tab| tab.panes.len())
+                        .sum::<usize>()
+                },
+                |rows| {
+                    rows.iter()
+                        .filter(|row| !row.is_workspace && !row.is_tab)
+                        .count()
+                },
+            ),
             "panes",
         )
     };
@@ -217,7 +226,11 @@ fn render_row(
     } else {
         Style::default().fg(p.subtext0).bg(p.panel_bg)
     };
-    let (status_icon, status_style) = agent_icon(row.status, row.seen, app.spinner_tick, p);
+    let (status_icon, status_style) = if matches!(row.target, NavigatorTarget::Remote { .. }) {
+        (" ", dim_style)
+    } else {
+        agent_icon(row.status, row.seen, app.spinner_tick, p)
+    };
     let status_style = if selected {
         base_style.add_modifier(Modifier::BOLD)
     } else if context_only {
@@ -390,7 +403,19 @@ fn selected_detail(app: &AppState, terminal_runtimes: &TerminalRuntimeRegistry) 
     let Some(row) = rows.get(app.navigator.selected) else {
         return String::new();
     };
-    match row.target {
+    let target = if app.navigator.snapshot.is_some()
+        && !matches!(row.target, NavigatorTarget::Remote { .. })
+    {
+        let Some(target) = app.resolve_navigator_local_target(&row.target, terminal_runtimes)
+        else {
+            return format!("{}: target changed; close and reopen to refresh", row.label);
+        };
+        target
+    } else {
+        row.target.clone()
+    };
+    match target {
+        NavigatorTarget::Remote { .. } => format!("{}: {}", row.label, row.meta),
         NavigatorTarget::Workspace { ws_idx } => workspace_detail(app, terminal_runtimes, ws_idx),
         NavigatorTarget::Tab { ws_idx, tab_idx } => {
             tab_detail(app, terminal_runtimes, ws_idx, tab_idx)
@@ -444,7 +469,12 @@ fn tab_detail(
     let rows = app.navigator_rows_from(terminal_runtimes);
     if let Some(meta) = rows
         .into_iter()
-        .find(|row| matches!(row.target, NavigatorTarget::Tab { ws_idx: row_ws_idx, tab_idx: row_tab_idx } if row_ws_idx == ws_idx && row_tab_idx == tab_idx))
+        .find(|row| {
+            let target = if app.navigator.snapshot.is_some() {
+                app.resolve_navigator_local_target(&row.target, terminal_runtimes)
+            } else { Some(row.target.clone()) };
+            matches!(target, Some(NavigatorTarget::Tab { ws_idx: row_ws_idx, tab_idx: row_tab_idx }) if row_ws_idx == ws_idx && row_tab_idx == tab_idx)
+        })
         .map(|row| row.meta)
         .filter(|meta| !meta.is_empty())
     {
@@ -498,7 +528,12 @@ fn rowless_workspace_activity(
 ) -> String {
     app.navigator_rows_from(terminal_runtimes)
         .into_iter()
-        .find(|row| matches!(row.target, NavigatorTarget::Workspace { ws_idx: row_ws_idx } if row_ws_idx == ws_idx))
+        .find(|row| {
+            let target = if app.navigator.snapshot.is_some() {
+                app.resolve_navigator_local_target(&row.target, terminal_runtimes)
+            } else { Some(row.target.clone()) };
+            matches!(target, Some(NavigatorTarget::Workspace { ws_idx: row_ws_idx }) if row_ws_idx == ws_idx)
+        })
         .map(|row| row.meta)
         .unwrap_or_default()
 }

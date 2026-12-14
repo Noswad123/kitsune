@@ -316,6 +316,9 @@ fn open_rename_selected_navigator_agent_pane(
     if state.navigator.scope != crate::app::state::NavigatorScope::Agents {
         return;
     }
+    if state.managed_active() {
+        return;
+    }
     let Some(row) = state
         .navigator_rows_from(terminal_runtimes)
         .get(state.navigator.selected)
@@ -323,11 +326,14 @@ fn open_rename_selected_navigator_agent_pane(
     else {
         return;
     };
+    let Some(target) = state.resolve_navigator_local_target(&row.target, terminal_runtimes) else {
+        return;
+    };
     let crate::app::state::NavigatorTarget::Pane {
         ws_idx,
         tab_idx: _,
         pane_id,
-    } = row.target.clone()
+    } = target.clone()
     else {
         return;
     };
@@ -340,7 +346,7 @@ fn open_rename_selected_navigator_agent_pane(
     {
         return;
     }
-    if state.focus_navigator_target(row.target) {
+    if state.focus_navigator_target(target) {
         open_rename_pane(state, pane_id);
     }
 }

@@ -538,6 +538,7 @@ impl App {
                     | NavigateAction::ToggleSidebar
                     | NavigateAction::ReloadConfig
                     | NavigateAction::Detach
+                    | NavigateAction::OpenNavigator
             )
         {
             return;
@@ -772,7 +773,7 @@ impl App {
                 leave_navigate_mode(&mut self.state);
             }
             NavigateAction::OpenNavigator => {
-                self.state.open_navigator_from(&self.terminal_runtimes)
+                self.open_outer_navigator(self.state.managed_view.source)
             }
             NavigateAction::OpenAgentNavigator => self.state.open_integration_inspector(),
         }

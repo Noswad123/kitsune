@@ -1,5 +1,7 @@
 use super::*;
-use crate::api::schema::{Method, Request, RuntimeFocusWorkspaceParams};
+use crate::api::schema::{
+    Method, Request, RuntimeFocusParams, RuntimeFocusTarget, RuntimeFocusWorkspaceParams,
+};
 use crate::app::test_support::{app_from_state, legacy_control_snapshot};
 
 #[tokio::test]
@@ -13,7 +15,7 @@ async fn runtime_control_empty_headless_dispatch_with_app_client_never_bootstrap
         (Method::RuntimeDescribe(Default::default()), false, None),
         (
             Method::RuntimeFocusWorkspace(RuntimeFocusWorkspaceParams {
-                expected_incarnation: incarnation,
+                expected_incarnation: incarnation.clone(),
                 workspace_id: "missing".into(),
             }),
             true,
@@ -23,6 +25,27 @@ async fn runtime_control_empty_headless_dispatch_with_app_client_never_bootstrap
             Method::RuntimeFocusWorkspace(RuntimeFocusWorkspaceParams {
                 expected_incarnation: "stale".into(),
                 workspace_id: "missing".into(),
+            }),
+            true,
+            Some("runtime_incarnation_mismatch"),
+        ),
+        (
+            Method::RuntimeFocus(RuntimeFocusParams {
+                expected_incarnation: incarnation,
+                target: RuntimeFocusTarget::Tab {
+                    workspace_id: "missing".into(),
+                    tab_id: "missing".into(),
+                },
+            }),
+            true,
+            Some("workspace_not_found"),
+        ),
+        (
+            Method::RuntimeFocus(RuntimeFocusParams {
+                expected_incarnation: "stale".into(),
+                target: RuntimeFocusTarget::Workspace {
+                    workspace_id: "missing".into(),
+                },
             }),
             true,
             Some("runtime_incarnation_mismatch"),
@@ -76,6 +99,12 @@ async fn runtime_control_headless_shutdown_guard_precedes_discovery_and_focus() 
         Method::RuntimeFocusWorkspace(RuntimeFocusWorkspaceParams {
             expected_incarnation: server.app.state.runtime_incarnation.clone(),
             workspace_id: "missing".into(),
+        }),
+        Method::RuntimeFocus(RuntimeFocusParams {
+            expected_incarnation: server.app.state.runtime_incarnation.clone(),
+            target: RuntimeFocusTarget::Workspace {
+                workspace_id: "missing".into(),
+            },
         }),
     ] {
         let before = legacy_control_snapshot(&server.app);

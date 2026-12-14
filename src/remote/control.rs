@@ -108,6 +108,10 @@ impl Endpoint {
 #[derive(Debug)]
 pub(crate) enum ControlOperation {
     Describe,
+    FocusTarget {
+        target: crate::api::schema::RuntimeFocusTarget,
+        expected_incarnation: String,
+    },
     FocusWorkspace {
         workspace_id: String,
         expected_incarnation: String,
@@ -116,6 +120,19 @@ pub(crate) enum ControlOperation {
 
 impl ControlOperation {
     fn validate(&self) -> Result<(), ControlError> {
+        if let Self::FocusTarget {
+            target,
+            expected_incarnation,
+        } = self
+        {
+            bounded_input(expected_incarnation, 256, "invalid_incarnation")?;
+            if !target.valid_tokens() {
+                return Err(ControlError::new(
+                    "invalid_target",
+                    "focus target must contain bounded exact IDs and generation",
+                ));
+            }
+        }
         if let Self::FocusWorkspace {
             workspace_id,
             expected_incarnation,
@@ -130,6 +147,7 @@ impl ControlOperation {
     fn request_id(&self) -> &'static str {
         match self {
             Self::Describe => "cli:api:describe",
+            Self::FocusTarget { .. } => "cli:api:focus-target",
             Self::FocusWorkspace { .. } => "cli:api:focus-workspace",
         }
     }
@@ -137,7 +155,7 @@ impl ControlOperation {
     fn after_spawn(&self, error: ControlError) -> ControlError {
         match self {
             Self::Describe => error,
-            Self::FocusWorkspace { .. } => ControlError::new(
+            Self::FocusWorkspace { .. } | Self::FocusTarget { .. } => ControlError::new(
                 "remote_outcome_unknown",
                 format!(
                     "remote focus outcome is unknown; do not retry automatically: {}",
@@ -203,6 +221,14 @@ fn remote_command(endpoint: &Endpoint, operation: &ControlOperation) -> String {
     argv.push("api".to_owned());
     match operation {
         ControlOperation::Describe => argv.push("describe".to_owned()),
+        ControlOperation::FocusTarget {
+            target,
+            expected_incarnation,
+        } => argv.extend([
+            "focus-target".to_owned(),
+            format!("--expected-incarnation={expected_incarnation}"),
+            format!("--target={}", serde_json::json!(target)),
+        ]),
         ControlOperation::FocusWorkspace {
             workspace_id,
             expected_incarnation,

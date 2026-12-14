@@ -113,29 +113,29 @@ pub(super) fn run(
             let mut unknown_outcome = false;
             let result = refresh(&endpoint, &shared, cancelled).and_then(|()| {
                 let state = lock(&shared);
-                if state.runtime.as_ref().is_none_or(|runtime| {
-                    runtime
-                        .workspaces
-                        .iter()
-                        .filter(|ws| ws.workspace_id == status.workspace_id)
-                        .count()
-                        != 1
-                }) {
+                if state
+                    .runtime
+                    .as_ref()
+                    .is_none_or(|runtime| !contains_focus(runtime, &status.focus, status.legacy))
+                {
                     return Err(error(
                         "attachment_focus_fence",
-                        "workspace no longer uniquely exists",
+                        "exact focus target no longer uniquely exists in the bound runtime",
                     ));
                 }
                 drop(state);
-                let value = control::execute(
-                    &endpoint,
-                    &ControlOperation::FocusWorkspace {
-                        workspace_id: status.workspace_id.clone(),
+                let operation = if status.legacy {
+                    ControlOperation::FocusWorkspace {
+                        workspace_id: status.focus.workspace_id().to_owned(),
                         expected_incarnation: status.expected_incarnation.clone(),
-                    },
-                    cancelled,
-                )
-                .map_err(|e| {
+                    }
+                } else {
+                    ControlOperation::FocusTarget {
+                        target: status.focus.clone(),
+                        expected_incarnation: status.expected_incarnation.clone(),
+                    }
+                };
+                let value = control::execute(&endpoint, &operation, cancelled).map_err(|e| {
                     unknown_outcome = true;
                     error(e.code, e.message)
                 })?;

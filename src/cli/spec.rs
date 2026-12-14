@@ -168,6 +168,20 @@ pub(super) fn api_command() -> Command {
         .about("Inspect socket API metadata and live runtime state")
         .subcommand(Command::new("snapshot").about("Print the live session snapshot"))
         .subcommand(
+            Command::new("focus-target")
+                .about("Focus an exact checked runtime resource")
+                .arg(
+                    option("expected-incarnation", "TOKEN")
+                        .required(true)
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new()),
+                )
+                .arg(
+                    option("target", "JSON")
+                        .required(true)
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new()),
+                ),
+        )
+        .subcommand(
             Command::new("describe")
                 .about("Print runtime identity and workspace inventory as JSON"),
         )

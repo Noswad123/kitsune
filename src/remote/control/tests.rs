@@ -12,6 +12,23 @@ fn focus() -> ControlOperation {
     }
 }
 
+#[test]
+fn resource_focus_validation_rejects_missing_or_unbounded_generation_before_spawn() {
+    for generation in [String::new(), "x".repeat(257), "bad\ngeneration".into()] {
+        let operation = ControlOperation::FocusTarget {
+            expected_incarnation: "owner".into(),
+            target: crate::api::schema::RuntimeFocusTarget::Pane {
+                workspace_id: "w1".into(),
+                tab_id: "w1:t1".into(),
+                pane_id: "w1:p1".into(),
+                terminal_id: "terminal".into(),
+                expected_runtime_generation: generation,
+            },
+        };
+        assert_eq!(operation.validate().unwrap_err().code, "invalid_target");
+    }
+}
+
 fn describe() -> Value {
     json!({
         "id": "cli:api:describe",
@@ -361,6 +378,129 @@ mod controlled {
         )
     }
 
+    fn navigation_description() -> Value {
+        let mut value = describe();
+        let runtime = &mut value["result"]["runtime"];
+        runtime["runtime_navigation"] = json!({"version":1});
+        runtime["workspaces"][0]["tabs"] = json!([{
+            "tab_id":"tab", "label":"tab", "panes":[{
+                "pane_id":"pane", "label":"pane", "terminal_id":"terminal",
+                "runtime_generation":"generation"
+            }]
+        }]);
+        value
+    }
+
+    #[test]
+    fn navigation_inventory_requires_explicit_bounded_unique_hierarchy() {
+        let value = navigation_description();
+        validate(&value).unwrap();
+        for pointer in [
+            "/result/runtime/workspaces/0",
+            "/result/runtime/workspaces/0/tabs/0",
+        ] {
+            let mut invalid = value.clone();
+            invalid
+                .pointer_mut(pointer)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(if pointer.ends_with("tabs/0") {
+                    "panes"
+                } else {
+                    "tabs"
+                });
+            assert!(validate(&invalid).is_err());
+        }
+        for duplicate in ["tab", "pane", "terminal"] {
+            let mut invalid = value.clone();
+            let mut tab = invalid["result"]["runtime"]["workspaces"][0]["tabs"][0].clone();
+            if duplicate != "tab" {
+                tab["tab_id"] = json!("different-tab");
+            }
+            if duplicate == "terminal" {
+                tab["panes"][0]["pane_id"] = json!("different-pane");
+            }
+            invalid["result"]["runtime"]["workspaces"][0]["tabs"]
+                .as_array_mut()
+                .unwrap()
+                .push(tab);
+            assert!(validate(&invalid).is_err(), "{duplicate}");
+        }
+        let mut invalid = value.clone();
+        invalid["result"]["runtime"]["workspaces"][0]["tabs"] = Value::Array(
+            (0..4097)
+                .map(|index| json!({"tab_id":format!("tab-{index}"), "label":"", "panes":[]}))
+                .collect(),
+        );
+        assert!(validate(&invalid).is_err());
+        let mut invalid = value.clone();
+        invalid["result"]["runtime"]["workspaces"][0]["tabs"][0]["panes"] = Value::Array((0..16385).map(|index| json!({"pane_id":format!("pane-{index}"), "terminal_id":format!("terminal-{index}"), "label":"", "runtime_generation":null})).collect());
+        assert!(validate(&invalid).is_err());
+        let mut future = value;
+        future["result"]["runtime"]["runtime_navigation"]["version"] = json!(99);
+        future["result"]["runtime"]["workspaces"][0]["tabs"] = json!({"future":"shape"});
+        let fallback = validate(&future).unwrap();
+        assert!(fallback["result"]["runtime"]["workspaces"][0]
+            .get("tabs")
+            .is_none());
+    }
+
+    #[test]
+    fn resource_focus_command_and_acknowledgement_preserve_exact_target() {
+        let target = crate::api::schema::RuntimeFocusTarget::Pane {
+            workspace_id: " exact workspace ".into(),
+            tab_id: "tab ' $HOME".into(),
+            pane_id: "pane".into(),
+            terminal_id: "terminal".into(),
+            expected_runtime_generation: "generation".into(),
+        };
+        let operation = ControlOperation::FocusTarget {
+            target: target.clone(),
+            expected_incarnation: "owner".into(),
+        };
+        operation.validate().unwrap();
+        let command = remote_command(&endpoint(), &operation);
+        assert!(command.contains("'focus-target'"));
+        assert!(command.contains("'--expected-incarnation=owner'"));
+        assert!(command.contains("--target="));
+        let acknowledgement = json!({"id":operation.request_id(), "result":{
+            "type":"runtime_focused", "incarnation":"owner", "target":target
+        }});
+        let check = |value: &Value| {
+            validation::response(
+                &endpoint(),
+                &operation,
+                ExitStatus::from_raw(0),
+                &serde_json::to_vec(value).unwrap(),
+                b"",
+            )
+        };
+        check(&acknowledgement).unwrap();
+        for pointer in [
+            "/result/incarnation",
+            "/result/target/workspace_id",
+            "/result/target/tab_id",
+            "/result/target/pane_id",
+            "/result/target/terminal_id",
+            "/result/target/expected_runtime_generation",
+            "/result/target/kind",
+        ] {
+            let mut invalid = acknowledgement.clone();
+            *invalid.pointer_mut(pointer).unwrap() = json!("changed");
+            assert!(check(&invalid).is_err(), "{pointer}");
+        }
+        let mut invalid = acknowledgement;
+        invalid["result"]["target"]["extra"] = json!(true);
+        assert!(check(&invalid).is_err());
+        assert_eq!(
+            operation
+                .after_spawn(ControlError::new("remote_io", "lost ack"))
+                .code,
+            "remote_outcome_unknown"
+        );
+    }
+
     fn reply_script(value: &Value) -> String {
         format!("printf '%s' {}", quote(&value.to_string()))
     }
@@ -403,6 +543,7 @@ mod controlled {
                 vec!["--session=named-session".into(), "client-bridge".into()]
             } else {
                 match operation {
+                    ControlOperation::FocusTarget { .. } => unreachable!("legacy fixture"),
                     ControlOperation::Describe => vec![
                         "--session=named-session".into(),
                         "api".into(),

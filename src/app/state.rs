@@ -900,6 +900,12 @@ impl Mode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NavigatorTarget {
+    Remote {
+        attachment: crate::api::schema::AttachmentTarget,
+        incarnation: String,
+        focus: crate::api::schema::RuntimeFocusTarget,
+        legacy: bool,
+    },
     Workspace {
         ws_idx: usize,
     },
@@ -988,6 +994,8 @@ pub(crate) enum NavigatorScope {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct NavigatorState {
+    /// App activation releases input and restores the selected presentation before focusing.
+    pub app_owned: bool,
     pub scope: NavigatorScope,
     pub query: String,
     pub selected: usize,
@@ -995,6 +1003,19 @@ pub(crate) struct NavigatorState {
     pub search_focused: bool,
     pub state_filter: Option<NavigatorStateFilter>,
     pub expanded_workspaces: std::collections::HashSet<String>,
+    pub expanded_remote_workspaces: std::collections::HashSet<String>,
+    /// Frozen inventory for this opening. Rendering and input use the same rows.
+    pub snapshot: Option<Vec<NavigatorRow>>,
+    pub agent_snapshot: Vec<NavigatorRow>,
+    pub local_fences: Vec<(NavigatorTarget, NavigatorLocalFence)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct NavigatorLocalFence {
+    pub workspace: String,
+    pub tab_root: Option<PaneId>,
+    pub terminal: Option<crate::terminal::TerminalId>,
+    pub runtime_generation: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -136,18 +136,55 @@ impl AppState {
         terminal_runtimes: &crate::terminal::TerminalRuntimeRegistry,
         scope: NavigatorScope,
     ) {
+        self.navigator.app_owned = false;
+        self.navigator.snapshot = None;
+        self.navigator.agent_snapshot.clear();
+        self.navigator.local_fences.clear();
         self.navigator.query.clear();
         self.navigator.scope = scope;
         self.navigator.search_focused = false;
         self.navigator.state_filter = None;
         self.navigator.scroll = 0;
         self.navigator.expanded_workspaces.clear();
+        self.navigator.expanded_remote_workspaces.clear();
 
         for ws in &self.workspaces {
             self.navigator.expanded_workspaces.insert(ws.id.clone());
         }
 
         self.mode = Mode::Navigator;
+        let mut snapshot = self.navigator_rows_from(terminal_runtimes);
+        self.navigator.agent_snapshot = self.navigator_agent_rows(terminal_runtimes);
+        for row in snapshot.iter().chain(self.navigator.agent_snapshot.iter()) {
+            let (ws_idx, tab_idx, pane_id) = match row.target {
+                NavigatorTarget::Workspace { ws_idx } => (ws_idx, None, None),
+                NavigatorTarget::Tab { ws_idx, tab_idx } => (ws_idx, Some(tab_idx), None),
+                NavigatorTarget::Pane {
+                    ws_idx,
+                    tab_idx,
+                    pane_id,
+                } => (ws_idx, Some(tab_idx), Some(pane_id)),
+                NavigatorTarget::Remote { .. } => continue,
+            };
+            let ws = &self.workspaces[ws_idx];
+            let tab = tab_idx.and_then(|idx| ws.tabs.get(idx));
+            let terminal = pane_id.and_then(|id| tab?.terminal_id(id)).cloned();
+            let runtime_generation = terminal
+                .as_ref()
+                .and_then(|id| terminal_runtimes.get(id))
+                .map(|runtime| runtime.runtime_generation().to_owned());
+            self.navigator.local_fences.push((
+                row.target.clone(),
+                super::state::NavigatorLocalFence {
+                    workspace: ws.id.clone(),
+                    tab_root: tab.map(|tab| tab.root_pane),
+                    terminal,
+                    runtime_generation,
+                },
+            ));
+        }
+        self.append_remote_navigator_rows(&mut snapshot);
+        self.navigator.snapshot = Some(snapshot);
         self.navigator.selected = self
             .current_navigator_row_index_from(terminal_runtimes)
             .unwrap_or(0);
@@ -194,6 +231,65 @@ impl AppState {
         &self,
         terminal_runtimes: &crate::terminal::TerminalRuntimeRegistry,
     ) -> Vec<NavigatorRow> {
+        if let Some(snapshot) = &self.navigator.snapshot {
+            let source = if self.navigator.scope == NavigatorScope::Agents {
+                &self.navigator.agent_snapshot
+            } else {
+                snapshot
+            };
+            let query = self.navigator.query.trim().to_lowercase();
+            let kind = navigator_query_kind(&query, self.navigator.state_filter);
+            let matches = source
+                .iter()
+                .map(|row| match kind {
+                    NavigatorQueryKind::Empty => true,
+                    NavigatorQueryKind::Text => navigator_matches(&query, &row.search_text),
+                    NavigatorQueryKind::State(filter) => {
+                        navigator_state_filter_matches(filter, row.status, row.seen)
+                    }
+                })
+                .collect::<Vec<_>>();
+            let expanded = source
+                .iter()
+                .map(|row| !row.is_workspace || self.navigator_workspace_expanded(&row.target))
+                .collect::<Vec<_>>();
+            let mut descendants_match = vec![false; source.len()];
+            let mut cascaded = vec![false; source.len()];
+            let mut hidden = vec![false; source.len()];
+            let mut ancestors: Vec<usize> = Vec::new();
+            // Depth is bounded by workspace -> tab -> pane. Keep a parent stack
+            // instead of rescanning every previous sibling on each keystroke/draw.
+            for (idx, row) in source.iter().enumerate() {
+                while ancestors
+                    .last()
+                    .is_some_and(|&parent| source[parent].depth >= row.depth)
+                {
+                    ancestors.pop();
+                }
+                for &parent in &ancestors {
+                    descendants_match[parent] |= matches[idx];
+                    cascaded[idx] |= matches[parent];
+                    hidden[idx] |= !expanded[parent];
+                }
+                ancestors.push(idx);
+            }
+            let mut rows = Vec::new();
+            for (idx, row) in source.iter().enumerate() {
+                if matches!(kind, NavigatorQueryKind::Empty) && hidden[idx] {
+                    continue;
+                }
+                let cascade = matches!(kind, NavigatorQueryKind::Text) && cascaded[idx];
+                if matches[idx] || descendants_match[idx] || cascade {
+                    let mut row = row.clone();
+                    row.matched = matches[idx];
+                    if row.is_workspace {
+                        row.expanded = !matches!(kind, NavigatorQueryKind::Empty) || expanded[idx];
+                    }
+                    rows.push(row);
+                }
+            }
+            return rows;
+        }
         if self.navigator.scope == NavigatorScope::Agents {
             return self.navigator_agent_rows(terminal_runtimes);
         }
@@ -204,7 +300,8 @@ impl AppState {
         for (ws_idx, ws) in self.workspaces.iter().enumerate() {
             let workspace_label = ws.display_name_from(&self.terminals, terminal_runtimes);
             let activity = workspace_activity_summary(ws, &self.terminals);
-            let workspace_search_text = format!("{workspace_label} {activity}").to_lowercase();
+            let workspace_search_text =
+                format!("Local {workspace_label} {activity}").to_lowercase();
             let workspace_matches = match query_kind {
                 NavigatorQueryKind::Empty => true,
                 NavigatorQueryKind::State(filter) => {
@@ -228,7 +325,11 @@ impl AppState {
                 target: NavigatorTarget::Workspace { ws_idx },
                 depth: 0,
                 label: format!("{workspace_label} ({pane_count})"),
-                meta: activity,
+                meta: if activity.is_empty() {
+                    "Local".into()
+                } else {
+                    format!("Local / {activity}")
+                },
                 status: state,
                 seen,
                 is_current: self.active == Some(ws_idx),
@@ -243,6 +344,193 @@ impl AppState {
             }
         }
         rows
+    }
+
+    fn navigator_workspace_expanded(&self, target: &NavigatorTarget) -> bool {
+        let key = self.navigator_expansion_key(target);
+        if matches!(target, NavigatorTarget::Remote { .. }) {
+            self.navigator.expanded_remote_workspaces.contains(&key)
+        } else {
+            self.navigator.expanded_workspaces.contains(&key)
+        }
+    }
+
+    fn navigator_expansion_key(&self, target: &NavigatorTarget) -> String {
+        match target {
+            NavigatorTarget::Remote {
+                attachment,
+                incarnation,
+                focus,
+                ..
+            } => {
+                // Serialization keeps attachment, incarnation and ancestry namespaces distinct.
+                serde_json::to_string(&(attachment, incarnation, focus)).unwrap_or_default()
+            }
+            _ => self
+                .navigator
+                .local_fences
+                .iter()
+                .find(|(captured, _)| captured == target)
+                .map(|(_, fence)| fence.workspace.clone())
+                .unwrap_or_else(|| match target {
+                    NavigatorTarget::Workspace { ws_idx } => self
+                        .workspaces
+                        .get(*ws_idx)
+                        .map(|ws| ws.id.clone())
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                }),
+        }
+    }
+
+    pub(crate) fn resolve_navigator_local_target(
+        &self,
+        target: &NavigatorTarget,
+        runtimes: &crate::terminal::TerminalRuntimeRegistry,
+    ) -> Option<NavigatorTarget> {
+        let (_, fence) = self
+            .navigator
+            .local_fences
+            .iter()
+            .find(|(captured, _)| captured == target)?;
+        let ws_idx = self
+            .workspaces
+            .iter()
+            .position(|ws| ws.id == fence.workspace)?;
+        let ws = &self.workspaces[ws_idx];
+        let Some(root) = fence.tab_root else {
+            return Some(NavigatorTarget::Workspace { ws_idx });
+        };
+        let tab_idx = ws.tabs.iter().position(|tab| tab.root_pane == root)?;
+        let NavigatorTarget::Pane { pane_id, .. } = target else {
+            return Some(NavigatorTarget::Tab { ws_idx, tab_idx });
+        };
+        let terminal = ws.tabs[tab_idx].terminal_id(*pane_id)?;
+        if Some(terminal) != fence.terminal.as_ref()
+            || runtimes
+                .get(terminal)
+                .map(|runtime| runtime.runtime_generation())
+                != fence.runtime_generation.as_deref()
+        {
+            return None;
+        }
+        Some(NavigatorTarget::Pane {
+            ws_idx,
+            tab_idx,
+            pane_id: *pane_id,
+        })
+    }
+
+    fn append_remote_navigator_rows(&mut self, rows: &mut Vec<NavigatorRow>) {
+        use crate::api::schema::RuntimeFocusTarget;
+        for entry in &self.managed_view.catalog {
+            if self.embedded_app || entry.info.phase != crate::api::schema::AttachmentPhase::Ready {
+                continue;
+            }
+            let Some(inventory) = entry
+                .inventory
+                .as_ref()
+                .filter(|inventory| !inventory.stale && inventory.error.is_none())
+            else {
+                continue;
+            };
+            let Some(runtime) = inventory.runtime.as_ref() else {
+                continue;
+            };
+            let hierarchy = runtime
+                .runtime_navigation
+                .as_ref()
+                .is_some_and(|cap| cap.version == 1);
+            let context = format!("{} / {}", entry.info.target, runtime.session);
+            let attachment = crate::api::schema::AttachmentTarget {
+                attachment_id: entry.info.attachment_id.clone(),
+                generation: entry.info.generation,
+            };
+            let make_row = |focus, label: String, depth, is_workspace, is_tab| NavigatorRow {
+                target: NavigatorTarget::Remote {
+                    attachment: attachment.clone(),
+                    incarnation: runtime.incarnation.clone(),
+                    focus,
+                    legacy: !hierarchy,
+                },
+                depth,
+                search_text: format!("{context} {label}").to_lowercase(),
+                label,
+                meta: if hierarchy {
+                    context.clone()
+                } else {
+                    "Workspace only; upgrade peer for pane navigation".into()
+                },
+                status: AgentState::Unknown,
+                seen: false,
+                is_current: false,
+                is_workspace,
+                is_tab,
+                expanded: true,
+                matched: true,
+            };
+            for workspace in &runtime.workspaces {
+                let row = make_row(
+                    RuntimeFocusTarget::Workspace {
+                        workspace_id: workspace.workspace_id.clone(),
+                    },
+                    format!("{context} / {}", workspace.label),
+                    0,
+                    true,
+                    false,
+                );
+                let key = match &row.target {
+                    NavigatorTarget::Remote {
+                        attachment,
+                        incarnation,
+                        focus,
+                        ..
+                    } => {
+                        serde_json::to_string(&(attachment, incarnation, focus)).unwrap_or_default()
+                    }
+                    _ => continue,
+                };
+                self.navigator.expanded_remote_workspaces.insert(key);
+                rows.push(row);
+                if !hierarchy {
+                    continue;
+                }
+                for tab in &workspace.tabs {
+                    rows.push(make_row(
+                        RuntimeFocusTarget::Tab {
+                            workspace_id: workspace.workspace_id.clone(),
+                            tab_id: tab.tab_id.clone(),
+                        },
+                        tab.label.clone(),
+                        1,
+                        false,
+                        true,
+                    ));
+                    for pane in &tab.panes {
+                        let mut row = make_row(
+                            RuntimeFocusTarget::Pane {
+                                workspace_id: workspace.workspace_id.clone(),
+                                tab_id: tab.tab_id.clone(),
+                                pane_id: pane.pane_id.clone(),
+                                terminal_id: pane.terminal_id.clone(),
+                                expected_runtime_generation: pane
+                                    .runtime_generation
+                                    .clone()
+                                    .unwrap_or_default(),
+                            },
+                            pane.label.clone(),
+                            2,
+                            false,
+                            false,
+                        );
+                        if pane.runtime_generation.is_none() {
+                            row.meta = format!("{context} / pane runtime unavailable");
+                        }
+                        rows.push(row);
+                    }
+                }
+            }
+        }
     }
 
     fn navigator_agent_rows(
@@ -657,16 +945,19 @@ impl AppState {
         else {
             return;
         };
-        let NavigatorTarget::Workspace { ws_idx } = row.target else {
+        if !row.is_workspace {
             return;
-        };
-        let Some(workspace_id) = self.workspaces.get(ws_idx).map(|ws| ws.id.clone()) else {
-            return;
-        };
-        if self.navigator.expanded_workspaces.contains(&workspace_id) {
-            self.navigator.expanded_workspaces.remove(&workspace_id);
+        }
+        let workspace_id = self.navigator_expansion_key(&row.target);
+        let expanded = if matches!(row.target, NavigatorTarget::Remote { .. }) {
+            &mut self.navigator.expanded_remote_workspaces
         } else {
-            self.navigator.expanded_workspaces.insert(workspace_id);
+            &mut self.navigator.expanded_workspaces
+        };
+        if expanded.contains(&workspace_id) {
+            expanded.remove(&workspace_id);
+        } else {
+            expanded.insert(workspace_id);
         }
         self.clamp_navigator_selection_from(terminal_runtimes);
     }
@@ -688,11 +979,23 @@ impl AppState {
         else {
             return false;
         };
-        self.focus_navigator_target(row.target)
+        if self.navigator.app_owned
+            || matches!(row.target, NavigatorTarget::Remote { .. })
+            || self.managed_active()
+        {
+            self.managed_view.request_navigate = Some(row.target);
+            return true;
+        }
+        let Some(target) = self.resolve_navigator_local_target(&row.target, terminal_runtimes)
+        else {
+            return false;
+        };
+        self.focus_navigator_target(target)
     }
 
     pub(crate) fn focus_navigator_target(&mut self, target: NavigatorTarget) -> bool {
         match target {
+            NavigatorTarget::Remote { .. } => false,
             NavigatorTarget::Workspace { ws_idx } => {
                 if ws_idx >= self.workspaces.len() {
                     return false;
@@ -2905,6 +3208,53 @@ mod tests {
         assert_eq!(state.active, Some(1));
         assert_eq!(state.workspaces[1].focused_pane_id(), Some(target));
         assert_eq!(state.mode, Mode::Terminal);
+    }
+
+    #[test]
+    fn navigator_local_reorder_before_redraw_keeps_captured_workspace_tab_and_terminal() {
+        let mut state = app_with_workspaces(&["one", "two"]);
+        state.workspaces[1].test_add_tab(Some("target"));
+        state.ensure_test_terminals();
+        let workspace = state.workspaces[1].id.clone();
+        let pane = state.workspaces[1].tabs[1].root_pane;
+        let terminal = state.workspaces[1].terminal_id(pane).unwrap().clone();
+        state.open_navigator();
+        state.navigator.selected = state.navigator_rows().iter().position(|row| matches!(row.target, NavigatorTarget::Pane { pane_id, .. } if pane_id == pane)).unwrap();
+        let captured = state.navigator_rows()[state.navigator.selected]
+            .target
+            .clone();
+        state.workspaces.swap(0, 1);
+        state.workspaces[0].tabs.swap(0, 1);
+        assert_eq!(
+            state.navigator_rows()[state.navigator.selected].target,
+            captured
+        );
+        assert!(state.accept_navigator_selection());
+        let active = &state.workspaces[state.active.unwrap()];
+        assert_eq!(active.id, workspace);
+        assert_eq!(active.focused_pane_id(), Some(pane));
+        assert_eq!(active.terminal_id(pane), Some(&terminal));
+        state.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn navigator_local_replaced_terminal_cannot_accept_stale_displayed_pane() {
+        let mut state = app_with_workspaces(&["one", "two"]);
+        state.open_navigator();
+        let pane = state.workspaces[1].tabs[0].root_pane;
+        state.navigator.selected = state.navigator_rows().iter().position(|row| matches!(row.target, NavigatorTarget::Pane { pane_id, .. } if pane_id == pane)).unwrap();
+        let replacement = state.workspaces[0]
+            .terminal_id(state.workspaces[0].tabs[0].root_pane)
+            .unwrap()
+            .clone();
+        state.workspaces[1].tabs[0]
+            .panes
+            .get_mut(&pane)
+            .unwrap()
+            .attached_terminal_id = replacement;
+        assert!(!state.accept_navigator_selection());
+        assert_eq!(state.mode, Mode::Navigator);
+        assert_eq!(state.active, Some(0));
     }
 
     #[test]

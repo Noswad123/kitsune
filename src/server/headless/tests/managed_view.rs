@@ -30,6 +30,44 @@ fn semantic_frame(client: &ClientConnection) -> &FrameData {
 }
 
 #[test]
+fn navigator_overlay_and_query_are_projected_per_client_without_foreign_runtime() {
+    let (mut server, first_rx, _) = retained_test_server(b"LOCAL");
+    server.app.state.ensure_test_terminals();
+    let (writer, _control, second_rx) = test_client_writer();
+    let mut second = test_app_client(Some(true), 2);
+    second.writer = Some(writer);
+    second.terminal_size = (120, 36);
+    server.clients.insert(2, second);
+    server.sync_foreground_client_state();
+    server.app.open_outer_navigator(1);
+    server.app.state.navigator.search_focused = true;
+    server.app.state.navigator.query = "private-first-query".into();
+    server.clients.get_mut(&1).unwrap().presentation = server.app.capture_managed_client();
+    server.render_and_stream();
+    first_rx.try_recv().unwrap();
+    second_rx.try_recv().unwrap();
+    let text = |client: &ClientConnection| {
+        semantic_frame(client)
+            .cells
+            .iter()
+            .map(|cell| cell.symbol.as_str())
+            .collect::<String>()
+    };
+    assert!(text(&server.clients[&1]).contains("private-first-query"));
+    assert!(!text(&server.clients[&2]).contains("private-first-query"));
+    assert_eq!(server.app.state.mode, app::Mode::Navigator);
+    assert_eq!(server.app.state.navigator.query, "private-first-query");
+    let first = server.clients[&1].presentation.clone();
+    let second = server.clients[&2].presentation.clone();
+    server.app.project_managed_client(2, &second, false);
+    assert_ne!(server.app.state.mode, app::Mode::Navigator);
+    assert!(server.app.state.navigator.snapshot.is_none());
+    server.app.project_managed_client(1, &first, false);
+    assert_eq!(server.app.state.navigator.query, "private-first-query");
+    server.app.state.assert_invariants_for_test();
+}
+
+#[test]
 fn pure_local_pty_dirty_keeps_clean_retained_success_path() {
     let (mut server, rx, _) = retained_test_server(b"LOCAL");
     server.render_and_stream();

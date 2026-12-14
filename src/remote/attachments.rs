@@ -89,7 +89,69 @@ struct Shared {
     refreshing: bool,
     refresh_requested: bool,
     pending_focus: Option<String>,
-    focus: VecDeque<AttachmentFocusStatus>,
+    focus: VecDeque<FocusJob>,
+}
+
+#[derive(Clone)]
+struct FocusJob {
+    operation: AttachmentOperationRef,
+    expected_incarnation: String,
+    focus: RuntimeFocusTarget,
+    legacy: bool,
+    state: AttachmentFocusState,
+    error: Option<ErrorBody>,
+}
+
+// Exact nested membership is checked both at admission and after the worker's refresh.
+fn contains_focus(runtime: &RuntimeDescription, focus: &RuntimeFocusTarget, legacy: bool) -> bool {
+    if !focus.valid_tokens()
+        || (!legacy
+            && runtime
+                .runtime_navigation
+                .as_ref()
+                .is_none_or(|cap| cap.version != 1))
+    {
+        return false;
+    }
+    let mut workspaces = runtime
+        .workspaces
+        .iter()
+        .filter(|ws| ws.workspace_id == focus.workspace_id());
+    let Some(workspace) = workspaces.next() else {
+        return false;
+    };
+    if workspaces.next().is_some() {
+        return false;
+    }
+    match focus {
+        RuntimeFocusTarget::Workspace { .. } => true,
+        RuntimeFocusTarget::Tab { tab_id, .. } | RuntimeFocusTarget::Pane { tab_id, .. } => {
+            let mut tabs = workspace.tabs.iter().filter(|tab| &tab.tab_id == tab_id);
+            let Some(tab) = tabs.next() else {
+                return false;
+            };
+            if tabs.next().is_some() {
+                return false;
+            }
+            match focus {
+                RuntimeFocusTarget::Pane {
+                    pane_id,
+                    terminal_id,
+                    expected_runtime_generation,
+                    ..
+                } => {
+                    let mut panes = tab.panes.iter().filter(|pane| &pane.pane_id == pane_id);
+                    let Some(pane) = panes.next() else {
+                        return false;
+                    };
+                    panes.next().is_none()
+                        && &pane.terminal_id == terminal_id
+                        && pane.runtime_generation.as_ref() == Some(expected_runtime_generation)
+                }
+                _ => true,
+            }
+        }
+    }
 }
 impl Shared {
     fn inventory(&self) -> AttachmentInventory {
@@ -517,6 +579,30 @@ impl Manager {
     }
 
     pub(crate) fn focus(&self, params: AttachmentFocusParams) -> Outcome<AttachmentOperationRef> {
+        self.queue_focus(
+            AttachmentFocusTargetParams {
+                target: params.target,
+                expected_incarnation: params.expected_incarnation,
+                focus: RuntimeFocusTarget::Workspace {
+                    workspace_id: params.workspace_id,
+                },
+            },
+            true,
+        )
+    }
+
+    pub(crate) fn focus_target(
+        &self,
+        params: AttachmentFocusTargetParams,
+    ) -> Outcome<AttachmentOperationRef> {
+        self.queue_focus(params, false)
+    }
+
+    fn queue_focus(
+        &self,
+        params: AttachmentFocusTargetParams,
+        legacy: bool,
+    ) -> Outcome<AttachmentOperationRef> {
         let entry = self.entry(&params.target.attachment_id, params.target.generation)?;
         let mut state = lock(&entry.shared);
         if entry.cancel.load(Ordering::Acquire)
@@ -529,23 +615,12 @@ impl Manager {
             || state.runtime.as_ref().is_none_or(|runtime| {
                 runtime.incarnation != params.expected_incarnation
                     || runtime.session != state.info.session
-                    || runtime
-                        .workspaces
-                        .iter()
-                        .filter(|ws| ws.workspace_id == params.workspace_id)
-                        .count()
-                        != 1
+                    || !contains_focus(runtime, &params.focus, legacy)
             })
         {
             return Err(error(
                 "attachment_focus_fence",
-                "focus requires a fresh unique workspace in the bound owner inventory",
-            ));
-        }
-        if !super::attachment_protocol::valid_token(&params.workspace_id) {
-            return Err(error(
-                "invalid_workspace_id",
-                "workspace ID must be a bounded nonempty token",
+                "focus requires a fresh exact target in the bound owner inventory",
             ));
         }
         if !state.fence_supported && state.accepted_input {
@@ -590,10 +665,11 @@ impl Manager {
             operation_id: uuid::Uuid::new_v4().to_string(),
         };
         state.pending_focus = Some(operation.operation_id.clone());
-        state.focus.push_back(AttachmentFocusStatus {
+        state.focus.push_back(FocusJob {
             operation: operation.clone(),
             expected_incarnation: params.expected_incarnation,
-            workspace_id: params.workspace_id,
+            focus: params.focus,
+            legacy,
             state: AttachmentFocusState::Queued,
             error: None,
         });
@@ -606,13 +682,39 @@ impl Manager {
         &self,
         operation: &AttachmentOperationRef,
     ) -> Outcome<AttachmentFocusStatus> {
+        let status = self.focus_target_status(operation)?;
+        if !matches!(status.focus, RuntimeFocusTarget::Workspace { .. }) {
+            return Err(error(
+                "attachment_operation_not_found",
+                "use focus_target_status for resource focus",
+            ));
+        }
+        Ok(AttachmentFocusStatus {
+            operation: status.operation,
+            workspace_id: status.focus.workspace_id().to_owned(),
+            expected_incarnation: status.expected_incarnation,
+            state: status.state,
+            error: status.error,
+        })
+    }
+
+    pub(crate) fn focus_target_status(
+        &self,
+        operation: &AttachmentOperationRef,
+    ) -> Outcome<AttachmentFocusTargetStatus> {
         let entry = self.entry(&operation.target.attachment_id, operation.target.generation)?;
         let state = lock(&entry.shared);
         state
             .focus
             .iter()
             .find(|status| status.operation == *operation)
-            .cloned()
+            .map(|status| AttachmentFocusTargetStatus {
+                operation: status.operation.clone(),
+                expected_incarnation: status.expected_incarnation.clone(),
+                focus: status.focus.clone(),
+                state: status.state,
+                error: status.error.clone(),
+            })
             .ok_or_else(|| {
                 error(
                     "attachment_operation_not_found",

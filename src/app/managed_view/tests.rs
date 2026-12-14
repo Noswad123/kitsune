@@ -60,6 +60,611 @@ fn outer_control_app(mode: Mode) -> App {
     app
 }
 
+fn navigator_catalog(host: &str, attachment: &str, hierarchy: bool) -> CatalogEntry {
+    let info = AttachmentInfo {
+        attachment_id: attachment.into(),
+        generation: 7,
+        phase: AttachmentPhase::Ready,
+        status_revision: 1,
+        target: host.into(),
+        session: "session".into(),
+        binary: "kitsune".into(),
+        expected_incarnation: "owner".into(),
+        discovered_incarnation: Some("owner".into()),
+        requested_geometry: AttachmentGeometry { cols: 80, rows: 24 },
+        observed_geometry: None,
+        modes: Default::default(),
+        cache_valid: true,
+        first_cursor: None,
+        last_cursor: None,
+        error: None,
+    };
+    let mut runtime: RuntimeDescription = serde_json::from_value(serde_json::json!({
+        "runtime_control":{"version":1}, "attachment_control":{"version":1},
+        "attachment_input_fence":{"version":1}, "incarnation":"owner", "session":"session",
+        "version":"fixture", "protocol":18, "focused_workspace_id":"w1",
+        "workspaces":[{"workspace_id":"w1", "label":"workspace", "tabs":[
+            {"tab_id":"t1", "label":"tab", "panes":[
+                {"pane_id":"p1", "label":"shell", "terminal_id":"terminal", "runtime_generation":"generation"}
+            ]}
+        ]}]
+    })).unwrap();
+    runtime.runtime_navigation = hierarchy.then_some(RuntimeNavigationDescriptor { version: 1 });
+    CatalogEntry {
+        inventory: Some(AttachmentInventory {
+            target: target(&info),
+            revision: 1,
+            runtime: Some(runtime),
+            age_ms: Some(0),
+            stale: false,
+            refreshing: false,
+            error: None,
+        }),
+        info,
+    }
+}
+
+fn remote_pane_intent(app: &App) -> super::super::state::NavigatorTarget {
+    app.state
+        .navigator_rows_from(&app.terminal_runtimes)
+        .into_iter()
+        .find(|row| {
+            matches!(
+                row.target,
+                super::super::state::NavigatorTarget::Remote {
+                    focus: RuntimeFocusTarget::Pane { .. },
+                    ..
+                }
+            )
+        })
+        .unwrap()
+        .target
+}
+
+#[test]
+fn navigator_remote_fences_reject_reconnect_replacement_and_moved_ancestry() {
+    let mut app = app_from_state(AppState::test_with_adversarial_identity_state());
+    app.state.managed_view.catalog = vec![navigator_catalog("host", "attachment", true)];
+    app.state.open_navigator_from(&app.terminal_runtimes);
+    let intent = remote_pane_intent(&app);
+    assert!(valid_navigator_remote(&app.state.managed_view.catalog, &intent).is_some());
+    let original = app.state.managed_view.catalog.clone();
+    for mutation in [
+        "attachment",
+        "incarnation",
+        "workspace",
+        "tab",
+        "pane",
+        "terminal",
+        "generation",
+        "stale",
+        "capability",
+    ] {
+        app.state.managed_view.catalog = original.clone();
+        let entry = &mut app.state.managed_view.catalog[0];
+        let inventory = entry.inventory.as_mut().unwrap();
+        let runtime = inventory.runtime.as_mut().unwrap();
+        match mutation {
+            "attachment" => entry.info.generation += 1,
+            "incarnation" => runtime.incarnation = "replacement".into(),
+            "workspace" => runtime.workspaces[0].workspace_id = "moved".into(),
+            "tab" => runtime.workspaces[0].tabs[0].tab_id = "moved".into(),
+            "pane" => runtime.workspaces[0].tabs[0].panes[0].pane_id = "other".into(),
+            "terminal" => runtime.workspaces[0].tabs[0].panes[0].terminal_id = "replacement".into(),
+            "generation" => {
+                runtime.workspaces[0].tabs[0].panes[0].runtime_generation =
+                    Some("replacement".into())
+            }
+            "stale" => inventory.stale = true,
+            "capability" => runtime.runtime_navigation = None,
+            _ => unreachable!(),
+        }
+        assert!(
+            valid_navigator_remote(&app.state.managed_view.catalog, &intent).is_none(),
+            "{mutation}"
+        );
+        // Refresh never replaces the already displayed intent with a newly indexed target.
+        assert_eq!(remote_pane_intent(&app), intent);
+    }
+    app.state.assert_invariants_for_test();
+}
+
+#[test]
+fn navigator_mixed_remote_ids_search_expansion_and_legacy_are_namespaced() {
+    use super::super::state::{NavigatorScope, NavigatorTarget};
+    let mut app = app_from_state(AppState::test_with_adversarial_identity_state());
+    app.state.managed_view.catalog = vec![
+        navigator_catalog("alpha", "a", true),
+        navigator_catalog("beta", "b", true),
+        navigator_catalog("legacy", "c", false),
+    ];
+    app.state.open_navigator_from(&app.terminal_runtimes);
+    let rows = app.state.navigator_rows_from(&app.terminal_runtimes);
+    let panes: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.target,
+                NavigatorTarget::Remote {
+                    focus: RuntimeFocusTarget::Pane { .. },
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(panes.len(), 2);
+    assert_ne!(panes[0].target, panes[1].target);
+    let legacy: Vec<_> = rows
+        .iter()
+        .filter(|row| row.search_text.contains("legacy"))
+        .collect();
+    assert_eq!(legacy.len(), 1);
+    assert!(legacy[0].meta.contains("Workspace only"));
+    app.state.navigator.selected = rows.iter().position(|row| matches!(&row.target, NavigatorTarget::Remote { attachment, focus: RuntimeFocusTarget::Workspace { .. }, .. } if attachment.attachment_id == "a")).unwrap();
+    app.state
+        .toggle_selected_navigator_workspace_from(&app.terminal_runtimes);
+    let collapsed = app.state.navigator_rows_from(&app.terminal_runtimes);
+    assert!(!collapsed.iter().any(|row| matches!(&row.target, NavigatorTarget::Remote { attachment, focus: RuntimeFocusTarget::Pane { .. }, .. } if attachment.attachment_id == "a")));
+    assert!(collapsed.iter().any(|row| matches!(&row.target, NavigatorTarget::Remote { attachment, focus: RuntimeFocusTarget::Pane { .. }, .. } if attachment.attachment_id == "b")));
+    app.state.navigator.query = "alpha session".into();
+    let searched = app.state.navigator_rows_from(&app.terminal_runtimes);
+    assert_eq!(
+        searched
+            .iter()
+            .filter(|row| matches!(row.target, NavigatorTarget::Remote { .. }))
+            .count(),
+        3
+    );
+    app.state.navigator.query.clear();
+    app.state.navigator.scope = NavigatorScope::Agents;
+    assert!(app
+        .state
+        .navigator_rows_from(&app.terminal_runtimes)
+        .iter()
+        .all(|row| !matches!(row.target, NavigatorTarget::Remote { .. })));
+    app.state.assert_invariants_for_test();
+}
+
+#[test]
+fn navigator_remote_reorder_and_refresh_cannot_retarget_accept_before_redraw() {
+    use super::super::state::NavigatorTarget;
+    let mut app = app_from_state(AppState::test_with_adversarial_identity_state());
+    app.state.managed_view.catalog = vec![
+        navigator_catalog("alpha", "a", true),
+        navigator_catalog("beta", "b", true),
+    ];
+    app.state.open_navigator_from(&app.terminal_runtimes);
+    let intent = remote_pane_intent(&app);
+    app.state.navigator.selected = app
+        .state
+        .navigator_rows_from(&app.terminal_runtimes)
+        .iter()
+        .position(|row| row.target == intent)
+        .unwrap();
+    app.state.managed_view.catalog.reverse();
+    app.state.managed_view.catalog[1].info.generation += 1;
+    assert!(app
+        .state
+        .accept_navigator_selection_from(&app.terminal_runtimes));
+    assert_eq!(
+        app.state.managed_view.request_navigate,
+        Some(intent.clone())
+    );
+    app.process_managed_requests(app.state.managed_view.source);
+    assert!(app.state.managed_view.presentation.pending_focus.is_none());
+    assert_eq!(app.state.mode, Mode::Navigator);
+    assert!(
+        matches!(intent, NavigatorTarget::Remote { attachment, .. } if attachment.attachment_id == "a")
+    );
+    app.state.assert_invariants_for_test();
+}
+
+#[test]
+fn navigator_mouse_accept_uses_frozen_row_after_catalog_reorder() {
+    let mut app = app_from_state(AppState::test_with_adversarial_identity_state());
+    app.project_managed_client(1, &ClientPresentation::default(), false);
+    app.state.managed_view.catalog = vec![
+        navigator_catalog("alpha", "a", true),
+        navigator_catalog("beta", "b", true),
+    ];
+    let workspace_count = app.state.workspaces.len();
+    app.open_outer_navigator(1);
+    let intent = remote_pane_intent(&app);
+    app.state.navigator.selected = app
+        .state
+        .navigator_rows_from(&app.terminal_runtimes)
+        .iter()
+        .position(|row| row.target == intent)
+        .unwrap();
+    draw(&mut app, 120, 36);
+    app.state
+        .ensure_navigator_selection_visible_from(&app.terminal_runtimes);
+    let rows = app.state.navigator_rows_from(&app.terminal_runtimes);
+    let lines = crate::app::state::navigator_display_lines(&rows);
+    let line =
+        crate::app::state::navigator_display_index_of_row(&lines, app.state.navigator.selected)
+            .unwrap();
+    let body = app.state.navigator_body_rect();
+    let y = body.y + (line - app.state.navigator.scroll) as u16;
+    app.state.managed_view.catalog.reverse();
+    // Acceptance after this refresh must fail, not select the newly indexed beta pane.
+    app.state.managed_view.catalog[1].info.generation += 1;
+    mouse(
+        &mut app,
+        1,
+        body.x + 6,
+        y,
+        MouseEventKind::Down(MouseButton::Left),
+    );
+    assert!(app.state.managed_view.presentation.pending_focus.is_none());
+    assert_eq!(app.state.mode, Mode::Navigator);
+    assert_eq!(remote_pane_intent(&app), intent);
+    assert_eq!(app.state.workspaces.len(), workspace_count);
+    assert!(app.attachments.list().is_empty());
+    app.state.assert_invariants_for_test();
+}
+
+#[test]
+fn navigator_local_accept_from_managed_resolves_before_native_projection() {
+    use super::super::state::NavigatorTarget;
+    let mut app = outer_control_app(Mode::Terminal);
+    app.open_outer_navigator(1);
+    let rows = app.state.navigator_rows_from(&app.terminal_runtimes);
+    let index = rows
+        .iter()
+        .position(|row| matches!(row.target, NavigatorTarget::Pane { .. }))
+        .unwrap();
+    let intent = rows[index].target.clone();
+    let expected = app
+        .state
+        .resolve_navigator_local_target(&intent, &app.terminal_runtimes)
+        .unwrap();
+    let NavigatorTarget::Pane {
+        ws_idx, pane_id, ..
+    } = expected
+    else {
+        unreachable!()
+    };
+    let workspace_id = app.state.workspaces[ws_idx].id.clone();
+    app.state.navigator.selected = index;
+    app.state.workspaces.reverse();
+    assert!(app
+        .state
+        .accept_navigator_selection_from(&app.terminal_runtimes));
+    assert!(app.state.managed_active());
+    app.process_managed_requests(1);
+    assert_eq!(
+        app.state.managed_view.presentation.content,
+        SelectedContent::Native
+    );
+    let active = &app.state.workspaces[app.state.active.unwrap()];
+    assert_eq!(active.id, workspace_id);
+    assert_eq!(active.focused_pane_id(), Some(pane_id));
+    assert_eq!(app.state.mode, Mode::Terminal);
+    app.state.assert_invariants_for_test();
+}
+
+#[test]
+fn navigator_cancel_preserves_surface_and_open_obsoletes_pending_selection() {
+    let mut app = outer_control_app(Mode::Terminal);
+    let previous = app.state.managed_view.presentation.content.clone();
+    let SelectedContent::Managed(selected) = previous.clone() else {
+        unreachable!()
+    };
+    let sequence = app.state.managed_view.presentation.selection_sequence;
+    let runtime = selected.runtime.clone();
+    app.state.managed_view.presentation.pending_focus = Some(PendingFocus {
+        operation: AttachmentOperationRef {
+            target: selected.target.clone(),
+            operation_id: "obsolete".into(),
+        },
+        selected,
+        sequence,
+        focus: Some(RuntimeFocusTarget::Workspace {
+            workspace_id: "w1".into(),
+        }),
+    });
+    let queued_focus = WorkspaceIntent {
+        target: machines::WorkspaceRef {
+            runtime,
+            workspace: "w1".into(),
+        },
+        generation: 1,
+    };
+    app.state.managed_view.request_focus = Some(queued_focus.clone());
+    app.state.managed_view.presentation.remote_press = Some(queued_focus);
+    app.state.managed_view.request_navigate =
+        Some(super::super::state::NavigatorTarget::Workspace { ws_idx: 0 });
+    app.state.managed_view.presentation.outer_control = false;
+    app.open_outer_navigator(2);
+    assert!(app.state.managed_view.presentation.pending_focus.is_some());
+    assert!(app.state.managed_view.request_focus.is_some());
+    assert!(app.state.managed_view.request_navigate.is_some());
+    assert_eq!(
+        app.state.managed_view.presentation.selection_sequence,
+        sequence
+    );
+    assert_eq!(app.state.mode, Mode::Terminal);
+    app.open_outer_navigator(1);
+    assert!(app.state.managed_view.presentation.pending_focus.is_none());
+    assert!(app.state.managed_view.presentation.remote_press.is_none());
+    assert!(app.state.managed_view.request_focus.is_none());
+    assert!(app.state.managed_view.request_navigate.is_none());
+    assert_ne!(
+        app.state.managed_view.presentation.selection_sequence,
+        sequence
+    );
+    assert!(!app.state.managed_view.presentation.outer_control);
+    super::super::input::handle_navigator_key(
+        &mut app.state,
+        &app.terminal_runtimes,
+        crossterm::event::KeyEvent::new(KeyCode::Esc, crossterm::event::KeyModifiers::NONE),
+    );
+    assert_eq!(app.state.managed_view.presentation.content, previous);
+    assert_eq!(app.state.mode, Mode::Terminal);
+    app.state.assert_invariants_for_test();
+}
+
+#[test]
+fn navigator_presentation_is_private_for_native_and_managed_clients() {
+    let mut app = outer_control_app(Mode::Terminal);
+    app.open_outer_navigator(1);
+    app.state.navigator.query = "first-client".into();
+    let first = app.capture_managed_client();
+    app.project_managed_client(2, &ClientPresentation::default(), false);
+    assert_ne!(app.state.mode, Mode::Navigator);
+    assert!(app.state.navigator.snapshot.is_none());
+    app.open_outer_navigator(2);
+    app.state.navigator.query = "second-client".into();
+    let second = app.capture_managed_client();
+    app.project_managed_client(1, &first, false);
+    assert_eq!(app.state.mode, Mode::Navigator);
+    assert_eq!(app.state.navigator.query, "first-client");
+    app.project_managed_client(2, &second, false);
+    assert_eq!(app.state.mode, Mode::Navigator);
+    assert_eq!(app.state.navigator.query, "second-client");
+    app.state.assert_invariants_for_test();
+}
+
+#[test]
+fn native_navigator_projection_restores_live_help_or_menu_base() {
+    for first_mode in [Mode::KeybindHelp, Mode::GlobalMenu] {
+        let mut app = app_from_state(AppState::test_with_adversarial_identity_state());
+        app.project_managed_client(1, &ClientPresentation::default(), false);
+        app.state.open_navigator_from(&app.terminal_runtimes);
+        app.state.navigator.query = "first-private-query".into();
+        app.state.navigator.selected = 1;
+        app.state.mode = first_mode;
+        app.state.keybind_help.query = "first-help-query".into();
+        app.state.keybind_help.scroll = 7;
+        app.state.keybind_help.search_focused = true;
+        app.state.global_menu.highlighted = 2;
+        let first = app.capture_managed_client();
+
+        // An uncaptured Native profile retains the existing Native modal fallback.
+        app.project_managed_client(2, &ClientPresentation::default(), false);
+        assert_eq!(app.state.mode, first_mode);
+        assert_eq!(app.state.keybind_help.query, "first-help-query");
+        assert_eq!(app.state.global_menu.highlighted, 2);
+        app.open_outer_navigator(2);
+        app.state.navigator.query = "second-private-query".into();
+        app.state.navigator.selected = 0;
+        app.state.navigator.snapshot.as_mut().unwrap()[0].label = "second-private-row".into();
+        app.state.keybind_help.query = "second-help-query".into();
+        app.state.keybind_help.scroll = 3;
+        app.state.keybind_help.search_focused = false;
+        app.state.global_menu.highlighted = 1;
+        let second = app.capture_managed_client();
+        assert_ne!(
+            first.dialogs.navigator.snapshot,
+            second.dialogs.navigator.snapshot
+        );
+
+        for _ in 0..2 {
+            app.project_managed_client(1, &first, false);
+            assert_eq!(app.state.mode, first_mode);
+            assert!(app.state.managed_view.native_navigator_base.is_none());
+            assert_eq!(app.state.keybind_help.query, "first-help-query");
+            assert_eq!(app.state.keybind_help.scroll, 7);
+            assert!(app.state.keybind_help.search_focused);
+            assert_eq!(app.state.global_menu.highlighted, 2);
+            assert_eq!(app.state.navigator.query, "first-private-query");
+            assert_eq!(app.state.navigator.selected, 1);
+            assert_eq!(
+                app.state.navigator.snapshot,
+                first.dialogs.navigator.snapshot
+            );
+            assert_eq!(
+                app.state.managed_view.presentation.content,
+                SelectedContent::Native
+            );
+
+            app.project_managed_client(2, &second, false);
+            assert_eq!(app.state.mode, Mode::Navigator);
+            assert!(app.state.managed_view.native_navigator_base.is_some());
+            assert_eq!(app.state.keybind_help.query, "second-help-query");
+            assert_eq!(app.state.keybind_help.scroll, 3);
+            assert!(!app.state.keybind_help.search_focused);
+            assert_eq!(app.state.global_menu.highlighted, 1);
+            assert_eq!(app.state.navigator.query, "second-private-query");
+            assert_eq!(app.state.navigator.selected, 0);
+            assert_eq!(
+                app.state.navigator.snapshot,
+                second.dialogs.navigator.snapshot
+            );
+            assert_eq!(
+                app.state.managed_view.presentation.content,
+                SelectedContent::Native
+            );
+        }
+        app.state.assert_invariants_for_test();
+    }
+}
+
+#[test]
+fn ordinary_native_and_embedded_projection_preserves_current_shared_modes_and_dialogs() {
+    let mut app = app_from_state(AppState::test_with_adversarial_identity_state());
+    app.project_managed_client(1, &ClientPresentation::default(), false);
+    app.state.mode = Mode::KeybindHelp;
+    app.state.keybind_help.query = "stale-help-query".into();
+    app.state.global_menu.highlighted = 2;
+    let stale_help = app.capture_managed_client();
+    app.state.mode = Mode::Prefix;
+    let stale_prefix = app.capture_managed_client();
+
+    for mode in [Mode::Prefix, Mode::KeybindHelp, Mode::GlobalMenu] {
+        app.state.mode = mode;
+        app.state.keybind_help.query = "current-shared-query".into();
+        app.state.keybind_help.scroll = 9;
+        app.state.keybind_help.search_focused = true;
+        app.state.global_menu.highlighted = 1;
+        for (source, saved, embedded) in [
+            (2, &stale_help, false),
+            (3, &stale_prefix, true),
+            (1, &stale_prefix, false),
+        ] {
+            app.project_managed_client(source, saved, embedded);
+            assert_eq!(app.state.mode, mode);
+            assert_eq!(app.state.keybind_help.query, "current-shared-query");
+            assert_eq!(app.state.keybind_help.scroll, 9);
+            assert!(app.state.keybind_help.search_focused);
+            assert_eq!(app.state.global_menu.highlighted, 1);
+            assert!(app.state.managed_view.native_navigator_base.is_none());
+        }
+    }
+    app.state.assert_invariants_for_test();
+}
+
+#[test]
+fn native_navigator_projection_uses_current_base_not_stale_native_modal_capture() {
+    let mut app = app_from_state(AppState::test_with_adversarial_identity_state());
+    app.project_managed_client(1, &ClientPresentation::default(), false);
+    app.state.mode = Mode::KeybindHelp;
+    let first = app.capture_managed_client();
+    app.project_managed_client(2, &ClientPresentation::default(), false);
+    app.open_outer_navigator(2);
+    let navigator = app.capture_managed_client();
+    app.project_managed_client(1, &first, false);
+    assert_eq!(app.state.mode, Mode::KeybindHelp);
+
+    app.state.mode = Mode::Prefix;
+    app.state.keybind_help.query = "current-base".into();
+    app.project_managed_client(2, &navigator, false);
+    assert_eq!(app.state.mode, Mode::Navigator);
+    app.project_managed_client(1, &first, false);
+    assert_eq!(app.state.mode, Mode::Prefix);
+    assert_eq!(app.state.keybind_help.query, "current-base");
+    app.state.assert_invariants_for_test();
+}
+
+#[test]
+fn native_navigator_base_is_restored_before_embedded_or_managed_projection() {
+    for embedded in [false, true] {
+        let mut app = app_from_state(AppState::test_with_adversarial_identity_state());
+        app.project_managed_client(1, &ClientPresentation::default(), false);
+        app.state.mode = Mode::GlobalMenu;
+        app.state.global_menu.highlighted = 2;
+        app.state.keybind_help.query = "native-base".into();
+        app.open_outer_navigator(1);
+        app.state.global_menu.highlighted = 0;
+        app.state.keybind_help.query = "navigator-dialog".into();
+        let incoming = if embedded {
+            ClientPresentation::default()
+        } else {
+            outer_control_app(Mode::Terminal).capture_managed_client()
+        };
+        app.project_managed_client(2, &incoming, embedded);
+        assert!(app.state.managed_view.native_navigator_base.is_none());
+        if embedded {
+            assert_eq!(app.state.mode, Mode::GlobalMenu);
+            assert_eq!(app.state.global_menu.highlighted, 2);
+            assert_eq!(app.state.keybind_help.query, "native-base");
+        } else {
+            let base = app.state.managed_view.native_presentation.as_ref().unwrap();
+            assert_eq!(base.mode, Mode::GlobalMenu);
+            assert_eq!(base.dialogs.menu.highlighted, 2);
+            assert_eq!(base.dialogs.help_query, "native-base");
+        }
+        app.project_managed_client(1, &ClientPresentation::default(), false);
+        assert_eq!(app.state.mode, Mode::GlobalMenu);
+        assert_eq!(app.state.global_menu.highlighted, 2);
+        assert_eq!(app.state.keybind_help.query, "native-base");
+        app.state.assert_invariants_for_test();
+    }
+}
+
+#[test]
+fn native_navigator_cancel_and_local_accept_do_not_resurrect_base_modal() {
+    for accept in [false, true] {
+        let mut app = app_from_state(AppState::test_with_adversarial_identity_state());
+        app.project_managed_client(1, &ClientPresentation::default(), false);
+        app.state.mode = Mode::KeybindHelp;
+        app.open_outer_navigator(1);
+        assert!(app.state.managed_view.native_navigator_base.is_some());
+        if accept {
+            assert!(app
+                .state
+                .accept_navigator_selection_from(&app.terminal_runtimes));
+            app.process_managed_requests(1);
+        } else {
+            super::super::input::handle_navigator_key(
+                &mut app.state,
+                &app.terminal_runtimes,
+                crossterm::event::KeyEvent::new(KeyCode::Esc, crossterm::event::KeyModifiers::NONE),
+            );
+        }
+        assert_eq!(app.state.mode, Mode::Terminal);
+        let closed = app.capture_managed_client();
+        app.project_managed_client(1, &closed, false);
+        assert_eq!(app.state.mode, Mode::Terminal);
+        assert!(app.state.managed_view.native_navigator_base.is_none());
+        app.state.assert_invariants_for_test();
+    }
+}
+
+#[test]
+fn navigator_blocks_remote_typing_until_a_new_displayed_geometry_fence() {
+    let mut app = app_from_state(AppState::test_with_adversarial_identity_state());
+    app.project_managed_client(1, &ClientPresentation::default(), false);
+    let mut entry = navigator_catalog("host", "attachment", true);
+    let geometry = AttachmentGeometry { cols: 80, rows: 24 };
+    entry.info.observed_geometry = Some(geometry);
+    let selected = ManagedAttachmentTarget {
+        target: target(&entry.info),
+        runtime: runtime_id(
+            &entry.info,
+            entry.inventory.as_ref().unwrap().runtime.as_ref().unwrap(),
+        ),
+    };
+    app.state.managed_view.catalog = vec![entry];
+    app.select_content(1, SelectedContent::Managed(selected.clone()));
+    app.state.managed_view.presentation.displayed = Some(DisplayedManaged {
+        selected: selected.clone(),
+        rect: Rect::new(0, 0, 80, 24),
+        geometry: Some(geometry),
+        sequence: app.state.managed_view.presentation.selection_sequence,
+    });
+    assert!(app.managed_input_context(1).unwrap().writable);
+    app.open_outer_navigator(1);
+    let context = app.managed_input_context(1).unwrap();
+    assert!(context.outer_dialog_active);
+    assert!(!context.writable);
+    super::super::input::handle_navigator_key(
+        &mut app.state,
+        &app.terminal_runtimes,
+        crossterm::event::KeyEvent::new(KeyCode::Esc, crossterm::event::KeyModifiers::NONE),
+    );
+    assert!(!app.managed_input_context(1).unwrap().writable);
+    app.state.managed_view.presentation.displayed = Some(DisplayedManaged {
+        selected,
+        rect: Rect::new(0, 0, 80, 24),
+        geometry: Some(geometry),
+        sequence: app.state.managed_view.presentation.selection_sequence,
+    });
+    assert!(app.managed_input_context(1).unwrap().writable);
+    app.state.assert_invariants_for_test();
+}
+
 #[test]
 fn outer_control_allowlist_consumes_unmatched_pane_tab_and_custom_bindings() {
     for mode in [Mode::Terminal, Mode::Navigate] {

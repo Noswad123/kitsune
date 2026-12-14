@@ -36,6 +36,23 @@ pub struct AttachmentFocusParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentFocusTargetParams {
+    pub target: AttachmentTarget,
+    pub expected_incarnation: String,
+    pub focus: super::RuntimeFocusTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AttachmentFocusTargetStatus {
+    pub operation: AttachmentOperationRef,
+    pub expected_incarnation: String,
+    pub focus: super::RuntimeFocusTarget,
+    pub state: AttachmentFocusState,
+    pub error: Option<super::ErrorBody>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AttachmentOperationRef {
     pub target: AttachmentTarget,
     pub operation_id: String,

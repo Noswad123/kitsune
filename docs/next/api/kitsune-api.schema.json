@@ -1714,6 +1714,26 @@
           ],
           "type": "object"
         },
+        "AttachmentFocusTargetParams": {
+          "additionalProperties": false,
+          "properties": {
+            "expected_incarnation": {
+              "type": "string"
+            },
+            "focus": {
+              "$ref": "#/schemas/request/$defs/RuntimeFocusTarget"
+            },
+            "target": {
+              "$ref": "#/schemas/request/$defs/AttachmentTarget"
+            }
+          },
+          "required": [
+            "target",
+            "expected_incarnation",
+            "focus"
+          ],
+          "type": "object"
+        },
         "AttachmentOpenParams": {
           "properties": {
             "binary": {
@@ -3548,6 +3568,97 @@
           ],
           "type": "string"
         },
+        "RuntimeFocusParams": {
+          "additionalProperties": false,
+          "properties": {
+            "expected_incarnation": {
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/schemas/request/$defs/RuntimeFocusTarget"
+            }
+          },
+          "required": [
+            "expected_incarnation",
+            "target"
+          ],
+          "type": "object"
+        },
+        "RuntimeFocusTarget": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "workspace",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "workspace_id"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "tab",
+                  "type": "string"
+                },
+                "tab_id": {
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "workspace_id",
+                "tab_id"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "expected_runtime_generation": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "pane",
+                  "type": "string"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "tab_id": {
+                  "type": "string"
+                },
+                "terminal_id": {
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "workspace_id",
+                "tab_id",
+                "pane_id",
+                "terminal_id",
+                "expected_runtime_generation"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "RuntimeFocusWorkspaceParams": {
           "properties": {
             "expected_incarnation": {
@@ -4487,6 +4598,38 @@
         {
           "properties": {
             "method": {
+              "const": "attachment.focus_target",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AttachmentFocusTargetParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "attachment.focus_target_status",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AttachmentOperationRef"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "attachment.paste",
               "type": "string"
             },
@@ -4812,6 +4955,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/RuntimeFocusWorkspaceParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "runtime.focus",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/RuntimeFocusParams"
             }
           },
           "required": [
@@ -6576,6 +6735,39 @@
             "operation",
             "workspace_id",
             "expected_incarnation",
+            "state"
+          ],
+          "type": "object"
+        },
+        "AttachmentFocusTargetStatus": {
+          "properties": {
+            "error": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ErrorBody"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "expected_incarnation": {
+              "type": "string"
+            },
+            "focus": {
+              "$ref": "#/schemas/success_response/$defs/RuntimeFocusTarget"
+            },
+            "operation": {
+              "$ref": "#/schemas/success_response/$defs/AttachmentOperationRef"
+            },
+            "state": {
+              "$ref": "#/schemas/success_response/$defs/AttachmentFocusState"
+            }
+          },
+          "required": [
+            "operation",
+            "expected_incarnation",
+            "focus",
             "state"
           ],
           "type": "object"
@@ -8651,6 +8843,22 @@
             },
             {
               "properties": {
+                "status": {
+                  "$ref": "#/schemas/success_response/$defs/AttachmentFocusTargetStatus"
+                },
+                "type": {
+                  "const": "attachment_focus_target_status",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "status"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
                 "attachment": {
                   "$ref": "#/schemas/success_response/$defs/AttachmentInfo"
                 },
@@ -8781,6 +8989,26 @@
                 "type",
                 "incarnation",
                 "workspace_id"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "incarnation": {
+                  "type": "string"
+                },
+                "target": {
+                  "$ref": "#/schemas/success_response/$defs/RuntimeFocusTarget"
+                },
+                "type": {
+                  "const": "runtime_focused",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "incarnation",
+                "target"
               ],
               "type": "object"
             },
@@ -9959,6 +10187,16 @@
             "runtime_control": {
               "$ref": "#/schemas/success_response/$defs/RuntimeControlDescriptor"
             },
+            "runtime_navigation": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/RuntimeNavigationDescriptor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "session": {
               "type": "string"
             },
@@ -9982,6 +10220,141 @@
           ],
           "type": "object"
         },
+        "RuntimeFocusTarget": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "workspace",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "workspace_id"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "tab",
+                  "type": "string"
+                },
+                "tab_id": {
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "workspace_id",
+                "tab_id"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "expected_runtime_generation": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "pane",
+                  "type": "string"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "tab_id": {
+                  "type": "string"
+                },
+                "terminal_id": {
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "workspace_id",
+                "tab_id",
+                "pane_id",
+                "terminal_id",
+                "expected_runtime_generation"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "RuntimeNavigationDescriptor": {
+          "properties": {
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "version"
+          ],
+          "type": "object"
+        },
+        "RuntimePaneInfo": {
+          "properties": {
+            "label": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "runtime_generation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "terminal_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "label",
+            "terminal_id"
+          ],
+          "type": "object"
+        },
+        "RuntimeTabInfo": {
+          "properties": {
+            "label": {
+              "type": "string"
+            },
+            "panes": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/RuntimePaneInfo"
+              },
+              "type": "array"
+            },
+            "tab_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "tab_id",
+            "label",
+            "panes"
+          ],
+          "type": "object"
+        },
         "RuntimeWorkspaceInfo": {
           "properties": {
             "git_branch": {
@@ -9992,6 +10365,13 @@
             },
             "label": {
               "type": "string"
+            },
+            "tabs": {
+              "default": [],
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/RuntimeTabInfo"
+              },
+              "type": "array"
             },
             "tokens": {
               "additionalProperties": {

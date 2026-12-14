@@ -11,7 +11,7 @@ pub(super) fn run_api_command(args: &[String]) -> std::io::Result<i32> {
     match subcommand {
         "schema" => api_schema(&args[1..]),
         "snapshot" => api_snapshot(&args[1..]),
-        "describe" | "focus-workspace" => api_runtime(args),
+        "describe" | "focus-workspace" | "focus-target" => api_runtime(args),
         "help" | "--help" | "-h" => {
             print_api_help();
             Ok(0)
@@ -83,6 +83,32 @@ fn parse_runtime_request(args: &[String]) -> Result<Request, clap::Error> {
         .no_binary_name(true)
         .try_get_matches_from(args)?;
     let (id, method) = match matches.subcommand() {
+        Some(("focus-target", matches)) => {
+            let target = serde_json::from_str::<crate::api::schema::RuntimeFocusTarget>(
+                matches
+                    .get_one::<String>("target")
+                    .expect("required by command spec"),
+            )
+            .map_err(|error| {
+                clap::Error::raw(clap::error::ErrorKind::ValueValidation, error.to_string())
+            })?;
+            if !target.valid_tokens() {
+                return Err(clap::Error::raw(
+                    clap::error::ErrorKind::ValueValidation,
+                    "target requires bounded exact IDs and generation",
+                ));
+            }
+            (
+                "cli:api:focus-target",
+                Method::RuntimeFocus(crate::api::schema::RuntimeFocusParams {
+                    expected_incarnation: matches
+                        .get_one::<String>("expected-incarnation")
+                        .expect("required by command spec")
+                        .clone(),
+                    target,
+                }),
+            )
+        }
         Some(("describe", _)) => (
             "cli:api:describe",
             Method::RuntimeDescribe(EmptyParams::default()),
@@ -148,6 +174,10 @@ fn print_api_help() {
     eprintln!("  {}", crate::product::command("api describe"));
     eprintln!(
         "  {}",
+        crate::product::command("api focus-target --expected-incarnation TOKEN --target JSON")
+    );
+    eprintln!(
+        "  {}",
         crate::product::command("api focus-workspace WORKSPACE_ID --expected-incarnation TOKEN")
     );
     eprintln!(
@@ -165,6 +195,33 @@ fn print_api_schema_help() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn focus_target_cli_requires_strict_json_and_generation() {
+        let target = serde_json::json!({"kind":"pane", "workspace_id":"w1", "tab_id":"w1:t1",
+            "pane_id":"w1:p1", "terminal_id":"terminal", "expected_runtime_generation":"generation"});
+        let args = |target: &serde_json::Value| {
+            vec![
+                "focus-target".into(),
+                "--expected-incarnation=owner".into(),
+                format!("--target={target}"),
+            ]
+        };
+        let request = super::parse_runtime_request(&args(&target)).unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::json!({"id":"cli:api:focus-target", "method":"runtime.focus",
+            "params":{"expected_incarnation":"owner", "target":target}})
+        );
+        let mut invalid = target.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_runtime_generation");
+        assert!(super::parse_runtime_request(&args(&invalid)).is_err());
+        invalid = target;
+        invalid["extra"] = serde_json::json!("ignored");
+        assert!(super::parse_runtime_request(&args(&invalid)).is_err());
+    }
     #[test]
     fn runtime_control_arguments_preserve_exact_values() {
         for workspace_id in ["w12", "001", "named workspace", "focused", " w1 "] {

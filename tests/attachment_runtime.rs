@@ -121,7 +121,7 @@ impl Fixture {
         // Preserve the production quoted remote command verbatim. Both shells
         // exec, so the manager's owned SSH child becomes the actual bridge.
         fixture.executable("b/ssh", &format!(
-            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n[ \"$#\" -eq 3 ] || exit 91\nshift\ncase \"$1\" in fixture-remote) role=r ;; fixture-second) role=s ;; *) exit 92 ;; esac\ncase \"$2\" in *\"'client-bridge'\"*) kind=bridge ;; *\"'focus-workspace'\"*) kind=focus ;; *\"'describe'\"*) kind=describe ;; *) exit 93 ;; esac\nprintf '%s %s\\n' \"$kind\" \"$1\" >> {calls}\nprintf '%s' \"$$\" > {markers}/ssh-$$\nif [ \"$kind\" = describe ] && [ -p {root}/ui-gate-\"$role\" ]; then\n  printf 'gate-wait %s pid=%s\\n' \"$1\" \"$$\" >> {root}/ssh-events\n  IFS= read -r token < {root}/ui-gate-\"$role\" || exit 94\n  [ \"$token\" = go ] || exit 95\n  printf 'gate-go %s pid=%s\\n' \"$1\" \"$$\" >> {root}/ssh-events\nfi\nprintf 'exec %s %s pid=%s role=%s\\n' \"$kind\" \"$1\" \"$$\" \"$role\" >> {root}/ssh-events\nexec /usr/bin/env -i HOME={root}/h/\"$role\" XDG_CONFIG_HOME={config} XDG_STATE_HOME={root}/s/\"$role\" XDG_DATA_HOME={root}/d/\"$role\" XDG_CACHE_HOME={root}/h/\"$role\"/cache XDG_RUNTIME_DIR={root}/h/\"$role\" TMPDIR={tmp} PATH={bin} SHELL=/bin/sh TERM=xterm-256color LANG=C LC_ALL=C /bin/sh -c \"$2\"\n",
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n[ \"$#\" -eq 3 ] || exit 91\nshift\ncase \"$1\" in fixture-remote) role=r ;; fixture-second) role=s ;; *) exit 92 ;; esac\ncase \"$2\" in *\"'client-bridge'\"*) kind=bridge ;; *\"'focus-workspace'\"*|*\"'focus-target'\"*) kind=focus ;; *\"'describe'\"*) kind=describe ;; *) exit 93 ;; esac\nprintf '%s %s\\n' \"$kind\" \"$1\" >> {calls}\nprintf '%s' \"$$\" > {markers}/ssh-$$\nif [ \"$kind\" = describe ] && [ -p {root}/ui-gate-\"$role\" ]; then\n  printf 'gate-wait %s pid=%s\\n' \"$1\" \"$$\" >> {root}/ssh-events\n  IFS= read -r token < {root}/ui-gate-\"$role\" || exit 94\n  [ \"$token\" = go ] || exit 95\n  printf 'gate-go %s pid=%s\\n' \"$1\" \"$$\" >> {root}/ssh-events\nfi\nprintf 'exec %s %s pid=%s role=%s\\n' \"$kind\" \"$1\" \"$$\" \"$role\" >> {root}/ssh-events\nexec /usr/bin/env -i HOME={root}/h/\"$role\" XDG_CONFIG_HOME={config} XDG_STATE_HOME={root}/s/\"$role\" XDG_DATA_HOME={root}/d/\"$role\" XDG_CACHE_HOME={root}/h/\"$role\"/cache XDG_RUNTIME_DIR={root}/h/\"$role\" TMPDIR={tmp} PATH={bin} SHELL=/bin/sh TERM=xterm-256color LANG=C LC_ALL=C /bin/sh -c \"$2\"\n",
             calls = quote(fixture.root.join("calls").to_str().unwrap()),
             markers = quote(fixture.root.join("p").to_str().unwrap()),
             root = quote(fixture.root.to_str().unwrap()),
@@ -936,7 +936,16 @@ fn normal_pty_client_selects_two_real_runtimes_and_preserves_outer_input_ownersh
                 fixture.root.join("hold").to_str().unwrap(),
                 fixture.root.join(shell).to_str().unwrap(),
             );
-            fs::write(config_path, format!("{config}\n[ui]\nsidebar_width = 36\n")).unwrap();
+            let goto = if role == 'l' {
+                "goto = 'prefix+f'\n"
+            } else {
+                ""
+            };
+            fs::write(
+                config_path,
+                format!("{config}{goto}\n[ui]\nsidebar_width = 36\n"),
+            )
+            .unwrap();
             // Keep insertion order local-manager first for teardown.
             fixture.start(role);
         }
@@ -975,6 +984,13 @@ fn normal_pty_client_selects_two_real_runtimes_and_preserves_outer_input_ownersh
                         .to_owned(),
                 );
                 let pane = panes.last().unwrap();
+                assert!(fixture
+                    .cli(
+                        role,
+                        &["pane", "rename", pane, &format!("{role}-pane-{number}")]
+                    )
+                    .status
+                    .success());
                 let marker = format!("PIXEL-{role}-{number}");
                 assert!(fixture
                     .cli(role, &["pane", "send-text", pane, &marker])
@@ -988,6 +1004,20 @@ fn normal_pty_client_selects_two_real_runtimes_and_preserves_outer_input_ownersh
             let described = fixture.describe(role);
             assert_eq!(described["session"], role.to_string());
             assert_eq!(described["focused_workspace_id"], ids[1]);
+            assert_eq!(described["runtime_navigation"]["version"], 1);
+            for (index, workspace) in described["workspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+            {
+                let pane = &workspace["tabs"][0]["panes"][0];
+                assert_eq!(pane["pane_id"], panes[index]);
+                assert_eq!(pane["label"], format!("{role}-pane-{}", index + 1));
+                assert!(pane["runtime_generation"]
+                    .as_str()
+                    .is_some_and(|generation| !generation.is_empty()));
+            }
             let actual: Vec<_> = described["workspaces"]
                 .as_array()
                 .unwrap()
@@ -1170,6 +1200,89 @@ fn normal_pty_client_selects_two_real_runtimes_and_preserves_outer_input_ownersh
                 "outer groups survive remote prefix",
                 |rows| remote_pixels(rows, role, 2),
             );
+        }
+
+        // Use the configured outer goto directly from managed content, with no
+        // control escape. Return Native through a pane, then restore s-space-2.
+        for (index, role, number) in [(1, 'r', 1), (0, 'l', 1), (2, 's', 2)] {
+            let before: Vec<_> = ['l', 'r', 's']
+                .into_iter()
+                .map(|owner| {
+                    (
+                        owner,
+                        fixture.describe(owner)["focused_workspace_id"].clone(),
+                        fixture.ok(owner, &["pane", "current"])["result"]["pane"]["pane_id"]
+                            .clone(),
+                    )
+                })
+                .collect();
+            let label = format!("{role}-pane-{number}");
+            let display = fixture.display.as_mut().unwrap();
+            display.send(b"\x02f");
+            display.wait(deadline, "outer goto shows machine contexts", |rows| {
+                rows.iter().any(|row| row.contains("search panes"))
+                    && ["Local", "fixture-remote / r", "fixture-second / s"]
+                        .iter()
+                        .all(|context| rows.iter().any(|row| main_region(row).contains(context)))
+            });
+            display.send(format!("/{label}").as_bytes());
+            display.wait(
+                deadline,
+                "goto search finds exact manual pane label",
+                |rows| {
+                    rows.iter().any(|row| row.contains(&format!("/ {label}")))
+                        // The modal spans the sidebar; Local context belongs to
+                        // its workspace row, not the pane's "shell" metadata.
+                        && rows
+                            .iter()
+                            .any(|row| row.contains(&label) && row.contains('└'))
+                        && rows.iter().any(|row| {
+                            row.contains(if role == 'l' {
+                                "Local"
+                            } else if role == 'r' {
+                                "fixture-remote / r"
+                            } else {
+                                "fixture-second / s"
+                            })
+                        })
+                },
+            );
+            display.send(b"\r");
+            display.wait(deadline, "goto selects owning pane pixels", |rows| {
+                !rows.iter().any(|row| row.contains("search panes"))
+                    && !rows.iter().any(|row| row.contains(&format!("/ {label}")))
+                    && if role == 'l' {
+                        groups_visible(rows)
+                            && rows
+                                .iter()
+                                .any(|row| main_region(row).contains("seen:PIXEL-l-1"))
+                            && rows.iter().any(|row| {
+                                let heading = sidebar(row);
+                                heading.contains("Local") && heading.contains('*')
+                            })
+                    } else {
+                        remote_pixels(rows, role, number)
+                    }
+            });
+            fixture.poll(
+                "Describe corroborates goto owning workspace and exact pane",
+                || {
+                    fixture.describe(role)["focused_workspace_id"]
+                        == workspaces[index].1[number - 1]
+                        && fixture.ok(role, &["pane", "current"])["result"]["pane"]["pane_id"]
+                            == workspaces[index].2[number - 1]
+                },
+            );
+            for (owner, workspace, pane) in before {
+                if owner != role {
+                    assert_eq!(fixture.describe(owner)["focused_workspace_id"], workspace);
+                    assert_eq!(
+                        fixture.ok(owner, &["pane", "current"])["result"]["pane"]["pane_id"],
+                        pane,
+                        "goto must not focus an unrelated runtime"
+                    );
+                }
+            }
         }
 
         // One raw capture proves both Esc cancellation (no literal) and the exact

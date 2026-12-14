@@ -5,7 +5,7 @@ use ratatui::{
 };
 
 use crate::app::{
-    state::{AppState, DragState, DragTarget, Mode, NavigatorTarget},
+    state::{AppState, DragState, DragTarget, Mode},
     App,
 };
 
@@ -153,7 +153,7 @@ impl App {
                             .navigator_rows_from(&self.terminal_runtimes)
                             .get(idx)
                             .map(|row| (row.target.clone(), row.is_workspace));
-                        if let Some((NavigatorTarget::Workspace { .. }, true)) = target {
+                        if let Some((_, true)) = target {
                             if self.state.navigator_row_caret_at(mouse.column) {
                                 self.state.toggle_selected_navigator_workspace_from(
                                     &self.terminal_runtimes,

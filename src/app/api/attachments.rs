@@ -27,6 +27,14 @@ impl App {
                 .focus_status(&operation)
                 .map(|status| ResponseResult::AttachmentFocusStatus { status }),
             Method::AttachmentPaste(params) => self.attachments.paste(&params.target, &params.text),
+            Method::AttachmentFocusTarget(params) => self
+                .attachments
+                .focus_target(params)
+                .map(|operation| ResponseResult::AttachmentFocusOperation { operation }),
+            Method::AttachmentFocusTargetStatus(operation) => self
+                .attachments
+                .focus_target_status(&operation)
+                .map(|status| ResponseResult::AttachmentFocusTargetStatus { status }),
             Method::AttachmentReleaseInput(target) => self.attachments.release_input(&target),
             Method::AttachmentOpen(params) => self
                 .attachments

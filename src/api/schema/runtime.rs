@@ -4,6 +4,12 @@ use serde::{Deserialize, Serialize};
 
 /// Compatibility contract for neutral runtime discovery and checked workspace focus.
 pub const RUNTIME_CONTROL_VERSION: u32 = 1;
+pub const RUNTIME_NAVIGATION_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RuntimeNavigationDescriptor {
+    pub version: u32,
+}
 
 /// Compatibility contract for owner-checked embedded admission.
 pub const EMBEDDED_ATTACHMENT_VERSION: u32 = 1;
@@ -40,6 +46,8 @@ pub struct RuntimeControlDescriptor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RuntimeDescription {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_navigation: Option<RuntimeNavigationDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment_input_fence: Option<AttachmentInputFenceDescriptor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment_control: Option<AttachmentControlDescriptor>,
@@ -58,6 +66,8 @@ pub struct RuntimeDescription {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RuntimeWorkspaceInfo {
+    #[serde(default)]
+    pub tabs: Vec<RuntimeTabInfo>,
     pub workspace_id: String,
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,11 +85,115 @@ pub struct RuntimeFocusWorkspaceParams {
     pub workspace_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RuntimeTabInfo {
+    pub tab_id: String,
+    pub label: String,
+    pub panes: Vec<RuntimePaneInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RuntimePaneInfo {
+    pub pane_id: String,
+    pub label: String,
+    pub terminal_id: String,
+    pub runtime_generation: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeFocusParams {
+    pub expected_incarnation: String,
+    pub target: RuntimeFocusTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RuntimeFocusTarget {
+    Workspace {
+        workspace_id: String,
+    },
+    Tab {
+        workspace_id: String,
+        tab_id: String,
+    },
+    Pane {
+        workspace_id: String,
+        tab_id: String,
+        pane_id: String,
+        terminal_id: String,
+        expected_runtime_generation: String,
+    },
+}
+
+impl RuntimeFocusTarget {
+    pub fn workspace_id(&self) -> &str {
+        match self {
+            Self::Workspace { workspace_id }
+            | Self::Tab { workspace_id, .. }
+            | Self::Pane { workspace_id, .. } => workspace_id,
+        }
+    }
+
+    pub(crate) fn valid_tokens(&self) -> bool {
+        let valid = |value: &str| {
+            !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+        };
+        valid(self.workspace_id())
+            && match self {
+                Self::Workspace { .. } => true,
+                Self::Tab { tab_id, .. } => valid(tab_id),
+                Self::Pane {
+                    tab_id,
+                    pane_id,
+                    terminal_id,
+                    expected_runtime_generation,
+                    ..
+                } => [tab_id, pane_id, terminal_id, expected_runtime_generation]
+                    .into_iter()
+                    .all(|v| valid(v)),
+            }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::schema::{EmptyParams, Method, Request, ResponseResult};
     use serde_json::json;
+
+    #[test]
+    fn resource_focus_is_strict_and_requires_pane_generation() {
+        let valid = json!({"expected_incarnation":"owner", "target":{
+            "kind":"pane", "workspace_id":"w1", "tab_id":"w1:t1", "pane_id":"w1:p1",
+            "terminal_id":"terminal", "expected_runtime_generation":"generation"
+        }});
+        let params: RuntimeFocusParams = serde_json::from_value(valid.clone()).unwrap();
+        assert_eq!(serde_json::to_value(params).unwrap(), valid);
+        for field in [
+            "workspace_id",
+            "tab_id",
+            "pane_id",
+            "terminal_id",
+            "expected_runtime_generation",
+        ] {
+            let mut invalid = valid.clone();
+            invalid["target"].as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<RuntimeFocusParams>(invalid).is_err(),
+                "{field}"
+            );
+        }
+        let mut invalid = valid.clone();
+        invalid["target"]["alias"] = json!("not permitted");
+        assert!(serde_json::from_value::<RuntimeFocusParams>(invalid).is_err());
+        let mut invalid = valid;
+        invalid["ignored"] = json!(true);
+        assert!(serde_json::from_value::<RuntimeFocusParams>(invalid).is_err());
+        let old: RuntimeWorkspaceInfo =
+            serde_json::from_value(json!({"workspace_id":"w1", "label":"old"})).unwrap();
+        assert!(old.tabs.is_empty());
+    }
 
     #[test]
     fn embedded_descriptor_is_optional_and_does_not_gate_runtime_control() {
@@ -88,6 +202,7 @@ mod tests {
             "version":"build", "protocol":18, "focused_workspace_id":null, "workspaces":[]
         });
         let runtime: RuntimeDescription = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(runtime.runtime_navigation, None);
         assert_eq!(runtime.embedded_attachment, None);
         assert_eq!(runtime.attachment_stream, None);
         assert_eq!(runtime.attachment_control, None);
@@ -162,6 +277,7 @@ mod tests {
         let request: Request = serde_json::from_value(focus.clone()).unwrap();
         assert_eq!(serde_json::to_value(request).unwrap(), focus);
         let runtime = RuntimeDescription {
+            runtime_navigation: None,
             attachment_input_fence: None,
             attachment_control: None,
             attachment_stream: None,

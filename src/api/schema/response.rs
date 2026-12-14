@@ -47,6 +47,9 @@ pub enum ResponseResult {
     AttachmentFocusStatus {
         status: super::AttachmentFocusStatus,
     },
+    AttachmentFocusTargetStatus {
+        status: super::AttachmentFocusTargetStatus,
+    },
     AttachmentInfo {
         attachment: super::AttachmentInfo,
     },
@@ -71,6 +74,10 @@ pub enum ResponseResult {
     RuntimeWorkspaceFocused {
         incarnation: String,
         workspace_id: String,
+    },
+    RuntimeFocused {
+        incarnation: String,
+        target: super::RuntimeFocusTarget,
     },
     TerminalInspected {
         terminal_id: String,

@@ -631,6 +631,8 @@ impl App {
             | Method::AttachmentRefresh(_)
             | Method::AttachmentFocus(_)
             | Method::AttachmentFocusStatus(_)
+            | Method::AttachmentFocusTarget(_)
+            | Method::AttachmentFocusTargetStatus(_)
             | Method::AttachmentPaste(_)
             | Method::AttachmentReleaseInput(_)
             | Method::AttachmentList(_)
@@ -642,6 +644,7 @@ impl App {
                 return self.handle_attachment_request(request.id, method)
             }
             Method::RuntimeDescribe(_) => return self.handle_runtime_describe(request.id),
+            Method::RuntimeFocus(params) => return self.handle_runtime_focus(request.id, params),
             Method::RuntimeFocusWorkspace(params) => {
                 return self.handle_runtime_focus_workspace(request.id, params)
             }

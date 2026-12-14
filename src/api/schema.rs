@@ -120,6 +120,10 @@ pub enum Method {
     AttachmentFocus(AttachmentFocusParams),
     #[serde(rename = "attachment.focus_status")]
     AttachmentFocusStatus(AttachmentOperationRef),
+    #[serde(rename = "attachment.focus_target")]
+    AttachmentFocusTarget(AttachmentFocusTargetParams),
+    #[serde(rename = "attachment.focus_target_status")]
+    AttachmentFocusTargetStatus(AttachmentOperationRef),
     #[serde(rename = "attachment.paste")]
     AttachmentPaste(AttachmentPasteParams),
     #[serde(rename = "attachment.release_input")]
@@ -163,6 +167,8 @@ pub enum Method {
     RuntimeDescribe(EmptyParams),
     #[serde(rename = "runtime.focus_workspace")]
     RuntimeFocusWorkspace(RuntimeFocusWorkspaceParams),
+    #[serde(rename = "runtime.focus")]
+    RuntimeFocus(RuntimeFocusParams),
     #[serde(rename = "terminal.inspect")]
     TerminalInspect(TerminalInspectParams),
     #[serde(rename = "terminal.focus")]

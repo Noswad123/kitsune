@@ -259,10 +259,13 @@ fn joined_terminal_outcome_and_cancelled_focus_publish_metadata_without_worker_w
             let mut state = lock(&manager.entries[0].shared);
             state.info.phase = AttachmentPhase::Closing;
             state.pending_focus = Some(operation.operation_id.clone());
-            state.focus.push_back(AttachmentFocusStatus {
+            state.focus.push_back(FocusJob {
                 operation: operation.clone(),
                 expected_incarnation: "owner".into(),
-                workspace_id: "w1".into(),
+                focus: RuntimeFocusTarget::Workspace {
+                    workspace_id: "w1".into(),
+                },
+                legacy: true,
                 state: AttachmentFocusState::Running,
                 error: None,
             });
@@ -373,6 +376,97 @@ fn focus_history_retains_only_32_terminal_statuses_and_latest_pending() {
             .state,
         AttachmentFocusState::Queued
     );
+}
+
+#[test]
+fn resource_focus_shares_queue_fence_freshness_and_legacy_status_adapter() {
+    let mut manager = manager();
+    let info = synthetic(&mut manager);
+    let focus = RuntimeFocusTarget::Pane {
+        workspace_id: "w1".into(),
+        tab_id: "w1:t1".into(),
+        pane_id: "w1:p1".into(),
+        terminal_id: "terminal".into(),
+        expected_runtime_generation: "generation".into(),
+    };
+    {
+        let mut state = lock(&manager.entries[0].shared);
+        state.runtime = Some(serde_json::from_value(serde_json::json!({
+            "runtime_control":{"version":1}, "runtime_navigation":{"version":1},
+            "incarnation":"owner", "session":"remote", "version":"fixture", "protocol":1,
+            "focused_workspace_id":null, "workspaces":[{"workspace_id":"w1", "label":"one", "tabs":[{
+                "tab_id":"w1:t1", "label":"tab", "panes":[{"pane_id":"w1:p1", "label":"pane", "terminal_id":"terminal", "runtime_generation":"generation"}]
+            }]}]
+        })).unwrap());
+        state.inventory_at = Some(Instant::now());
+        state.fence_supported = true;
+    }
+    let params = AttachmentFocusTargetParams {
+        target: target(&info),
+        expected_incarnation: "owner".into(),
+        focus: focus.clone(),
+    };
+    let legacy = manager
+        .focus(AttachmentFocusParams {
+            target: target(&info),
+            expected_incarnation: "owner".into(),
+            workspace_id: "w1".into(),
+        })
+        .unwrap();
+    let fence = lock(&manager.entries[0].shared)
+        .fence
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+    let operation = manager.focus_target(params.clone()).unwrap();
+    assert_eq!(
+        manager.focus_status(&legacy).unwrap().state,
+        AttachmentFocusState::Superseded
+    );
+    assert_eq!(
+        manager.focus_target_status(&operation).unwrap().focus,
+        focus
+    );
+    assert_eq!(
+        manager.focus_target_status(&operation).unwrap().state,
+        AttachmentFocusState::Queued
+    );
+    assert!(manager.focus_status(&operation).is_err());
+    {
+        let mut state = lock(&manager.entries[0].shared);
+        assert_eq!(state.fence.as_ref().unwrap().id, fence);
+        assert!(state.input_gate_closed);
+        assert_eq!(state.focus.len(), 2);
+        state.inventory_at = Some(Instant::now() - STALE_AFTER);
+    }
+    assert!(manager.focus_target(params.clone()).is_err());
+    {
+        let mut state = lock(&manager.entries[0].shared);
+        state.inventory_at = Some(Instant::now());
+        state.runtime.as_mut().unwrap().workspaces[0].tabs[0].panes[0].runtime_generation = None;
+    }
+    assert!(manager.focus_target(params.clone()).is_err());
+    {
+        let mut state = lock(&manager.entries[0].shared);
+        state
+            .runtime
+            .as_mut()
+            .unwrap()
+            .runtime_navigation
+            .as_mut()
+            .unwrap()
+            .version = 99;
+    }
+    assert!(manager
+        .focus_target(AttachmentFocusTargetParams {
+            focus: RuntimeFocusTarget::Workspace {
+                workspace_id: "w1".into()
+            },
+            ..params
+        })
+        .is_err());
+    assert_eq!(lock(&manager.entries[0].shared).focus.len(), 2);
 }
 
 #[test]
@@ -2433,6 +2527,132 @@ mod processes {
         assert!(lock(&manager.entries[0].shared).input_gate_closed);
     }
 
+    #[test]
+    fn resource_focus_worker_refreshes_fences_and_never_retries_unknown_outcomes() {
+        for mode in ["navigation", "navigation-unknown", "navigation-stale"] {
+            let fixture = Fixture::new();
+            let mut manager = manager();
+            fixture.install(&mut manager);
+            let opened = manager.connect(connect_params(mode)).unwrap();
+            let target = target(&opened);
+            wait(&mut manager, &target, AttachmentPhase::Ready);
+            let focus = RuntimeFocusTarget::Pane {
+                workspace_id: "w1".into(),
+                tab_id: "w1:t1".into(),
+                pane_id: "w1:p1".into(),
+                terminal_id: "w1-terminal".into(),
+                expected_runtime_generation: "generation".into(),
+            };
+            if mode == "navigation-stale" {
+                std::fs::write(fixture.root.join("block-describe"), "").unwrap();
+            }
+            let operation = manager
+                .focus_target(AttachmentFocusTargetParams {
+                    target: target.clone(),
+                    expected_incarnation: "owner".into(),
+                    focus: focus.clone(),
+                })
+                .unwrap();
+            if mode == "navigation-stale" {
+                until(&mut manager, |_| {
+                    fixture.root.join("describe-running").exists()
+                });
+                std::fs::write(fixture.root.join("missing-generation"), "").unwrap();
+                std::fs::write(fixture.root.join("describe-release"), "").unwrap();
+            }
+            until(&mut manager, |manager| {
+                matches!(
+                    manager.focus_target_status(&operation).unwrap().state,
+                    AttachmentFocusState::Succeeded | AttachmentFocusState::Failed
+                )
+            });
+            let status = manager.focus_target_status(&operation).unwrap();
+            assert_eq!(status.focus, focus);
+            assert!(fixture.root.join("fence-received").exists());
+            if mode == "navigation" {
+                assert_eq!(status.state, AttachmentFocusState::Succeeded);
+                let acknowledged: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(fixture.root.join("actual-target")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(acknowledged, serde_json::json!(focus));
+            } else {
+                assert_eq!(status.state, AttachmentFocusState::Failed);
+                assert_eq!(
+                    status.error.unwrap().code,
+                    if mode == "navigation-unknown" {
+                        "remote_outcome_unknown"
+                    } else {
+                        "attachment_focus_fence"
+                    }
+                );
+            }
+            manager.close(&target).unwrap();
+            wait(
+                &mut manager,
+                &target,
+                if mode == "navigation-unknown" {
+                    AttachmentPhase::Failed
+                } else {
+                    AttachmentPhase::Closed
+                },
+            );
+            let calls = std::fs::read_to_string(fixture.root.join("calls")).unwrap();
+            assert_eq!(
+                calls
+                    .lines()
+                    .filter(|line| line.starts_with("focus "))
+                    .count(),
+                if mode == "navigation-stale" { 0 } else { 1 }
+            );
+            fixture.assert_reaped();
+        }
+    }
+
+    #[test]
+    fn resource_focus_neutral_api_never_creates_local_workspaces() {
+        let fixture = Fixture::new();
+        let mut app = app_from_state(AppState::test_new());
+        fixture.install(&mut app.attachments);
+        let opened = call(
+            &mut app,
+            Method::AttachmentConnect(connect_params("navigation")),
+        );
+        let info: AttachmentInfo =
+            serde_json::from_value(opened["result"]["attachment"].clone()).unwrap();
+        let target = target(&info);
+        wait(&mut app.attachments, &target, AttachmentPhase::Ready);
+        let focus = RuntimeFocusTarget::Tab {
+            workspace_id: "w1".into(),
+            tab_id: "w1:t1".into(),
+        };
+        let response = call(
+            &mut app,
+            Method::AttachmentFocusTarget(AttachmentFocusTargetParams {
+                target: target.clone(),
+                expected_incarnation: "owner".into(),
+                focus: focus.clone(),
+            }),
+        );
+        let operation: AttachmentOperationRef =
+            serde_json::from_value(response["result"]["operation"].clone()).unwrap();
+        until(&mut app.attachments, |manager| {
+            manager.focus_target_status(&operation).unwrap().state
+                == AttachmentFocusState::Succeeded
+        });
+        let status = call(&mut app, Method::AttachmentFocusTargetStatus(operation));
+        assert_eq!(status["result"]["type"], "attachment_focus_target_status");
+        assert_eq!(
+            status["result"]["status"]["focus"],
+            serde_json::json!(focus)
+        );
+        assert!(app.state.workspaces.is_empty());
+        assert_eq!(app.terminal_runtimes.len(), 0);
+        app.attachments.close(&target).unwrap();
+        wait(&mut app.attachments, &target, AttachmentPhase::Closed);
+        fixture.assert_reaped();
+    }
+
     const FAKE_SSH: &str = r#"#!/usr/bin/env python3
 import base64, json, os, select, shlex, sys, time
 root = os.path.dirname(__file__)
@@ -2457,7 +2677,7 @@ if os.path.exists(os.path.join(root, 'execute-remote')):
 else:
     args = shlex.split(sys.argv[-1])
     mode = sys.argv[-2]
-kind = 'bridge' if 'client-bridge' in args else ('focus' if 'focus-workspace' in args else 'describe')
+kind = 'bridge' if 'client-bridge' in args else ('focus' if 'focus-workspace' in args or 'focus-target' in args else 'describe')
 with open(os.path.join(root, 'calls'), 'a') as calls:
     calls.write(kind + ' ' + mode + '\n')
 if any(k.startswith('KITSUNE_') for k in os.environ):
@@ -2472,19 +2692,25 @@ if 'client-bridge' not in args:
         while not os.path.exists(os.path.join(root, 'describe-release')):
             time.sleep(0.005)
     if kind == 'focus':
-        workspace = args[-1]
+        target = json.loads(next(a[len('--target='):] for a in args if a.startswith('--target='))) if 'focus-target' in args else None
+        workspace = target['workspace_id'] if target else args[-1]
         if mode == 'focus-block':
             open(os.path.join(root, 'focus-running'), 'w').close()
             while not os.path.exists(os.path.join(root, 'focus-release')):
                 time.sleep(0.005)
-        if mode == 'focus-unknown':
+        if mode in ('focus-unknown', 'navigation-unknown'):
             print('not an acknowledgement', flush=True)
             raise SystemExit(0)
         with open(os.path.join(root, 'actual-focus'), 'w') as out:
             out.write(workspace)
         if mode == 'ack-error':
             open(os.path.join(root, 'describe-error'), 'w').close()
-        print(json.dumps(dict(id='cli:api:focus-workspace', result=dict(type='runtime_workspace_focused', incarnation='owner', workspace_id=workspace))), flush=True)
+        if target:
+            with open(os.path.join(root, 'actual-target'), 'w') as out:
+                json.dump(target, out)
+            print(json.dumps(dict(id='cli:api:focus-target', result=dict(type='runtime_focused', incarnation='owner', target=target))), flush=True)
+        else:
+            print(json.dumps(dict(id='cli:api:focus-workspace', result=dict(type='runtime_workspace_focused', incarnation='owner', workspace_id=workspace))), flush=True)
         raise SystemExit(0)
     if os.path.exists(os.path.join(root, 'describe-error')):
         print(json.dumps(dict(id='cli:api:describe', error=dict(code='fixture_error', message='describe unavailable'))), file=sys.stderr, flush=True)
@@ -2493,6 +2719,11 @@ if 'client-bridge' not in args:
     focused = open(focus_path).read() if os.path.exists(focus_path) else None
     owner = 'parent' if mode == 'self' else ('replacement' if mode == 'stale' or os.path.exists(os.path.join(root, 'replacement')) else 'owner')
     runtime = dict(runtime_control=dict(version=1), embedded_attachment=dict(version=1), attachment_stream=dict(version=1), attachment_control=dict(version=1), incarnation=owner, session='remote', version='different-build', protocol=9999, focused_workspace_id=focused, workspaces=[dict(workspace_id=w, label=w) for w in ['w1', 'w2']])
+    if mode.startswith('navigation'):
+        runtime['runtime_navigation'] = dict(version=1)
+        for workspace in runtime['workspaces']:
+            w = workspace['workspace_id']
+            workspace['tabs'] = [dict(tab_id=w+':t1', label='tab', panes=[dict(pane_id=w+':p1', label='pane', terminal_id=w+'-terminal', runtime_generation=None if os.path.exists(os.path.join(root, 'missing-generation')) else 'generation')])]
     if mode not in ('legacy', 'no-fence'):
         runtime['attachment_input_fence'] = dict(version=1)
     if mode == 'legacy':
